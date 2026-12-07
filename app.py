@@ -18,9 +18,9 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import streamlit.components.v1 as components
 
-# 自動相容載入 core_engine（若誤傳成 core_engine_6.py 亦可自動偵測備援）
+# 自動相容載入 core_engine（支援 core_engine.py 或帶編號後綴檔名）
 _ce = None
-for _mod_name in ("core_engine", "core_engine_6"):
+for _mod_name in ("core_engine", "core_engine_7", "core_engine_6"):
     try:
         _cand = importlib.import_module(_mod_name)
         if hasattr(_cand, "DEFAULT_CRYPTO_SYMBOLS") and hasattr(_cand, "compute_surge_ranking"):
@@ -31,7 +31,7 @@ for _mod_name in ("core_engine", "core_engine_6"):
 
 if _ce is None:
     st.error(
-        "❌ 找不到最新版本的 `core_engine.py`！請確認 GitHub 倉庫中的 `core_engine.py` 已用最新版覆蓋（注意檔名必須為 `core_engine.py`，不可為 `core_engine_6.py`）。"
+        "❌ 找不到 `core_engine.py`！請確認 GitHub 倉庫中已上傳 `core_engine.py`。"
     )
     st.stop()
 
@@ -60,30 +60,133 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# 樣式與台灣紅漲綠跌視覺規範
+# 樣式規範：還原緊湊戰情室排版 ＋ 強制橫向滑動分頁列（禁止手機端縱向堆疊）
 # ==============================================================================
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
-    div[data-testid="stButton"] > button {
-        border-radius: 10px;
-        font-weight: 600;
-        transition: all 0.15s ease-in-out;
+    .block-container {
+        padding-top: 0.9rem !important;
+        padding-bottom: 1.8rem !important;
+        padding-left: 0.85rem !important;
+        padding-right: 0.85rem !important;
+        max-width: 1400px;
+    }
+
+    /* 頂部 4 大資產總覽卡片：手機 2x2 緊湊格線、桌面 4 欄並排 */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 8px;
+    }
+    @media (max-width: 768px) {
+        .kpi-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+        }
     }
     .kpi-card {
         background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
         border: 1px solid #334155;
         border-radius: 12px;
-        padding: 14px 16px;
+        padding: 10px 12px;
         color: #f8fafc;
-        margin-bottom: 6px;
     }
-    .kpi-title { font-size: 0.88rem; color: #94a3b8; margin-bottom: 4px; }
-    .kpi-value { font-size: 1.55rem; font-weight: 700; letter-spacing: 0.3px; }
-    .kpi-sub { font-size: 0.82rem; margin-top: 4px; }
+    .kpi-title {
+        font-size: 0.78rem;
+        color: #94a3b8;
+        margin-bottom: 2px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .kpi-value {
+        font-size: 1.22rem;
+        font-weight: 700;
+        letter-spacing: 0.2px;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .kpi-sub {
+        font-size: 0.75rem;
+        margin-top: 3px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     .up-tw { color: #ef4444; font-weight: 700; }
     .down-tw { color: #22c55e; font-weight: 700; }
+
+    /* 強制所有橫向 Radio 導覽列維持「單列橫向滑動」，絕不縱向折行堆疊 */
+    div[data-testid="stRadio"] > div[role="radiogroup"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        -webkit-overflow-scrolling: touch !important;
+        gap: 8px !important;
+        padding: 4px 2px 8px 2px !important;
+        scrollbar-width: none;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"]::-webkit-scrollbar {
+        display: none;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label {
+        flex: 0 0 auto !important;
+        white-space: nowrap !important;
+        background: #1e293b !important;
+        border: 1px solid #334155 !important;
+        border-radius: 999px !important;
+        padding: 6px 14px !important;
+        margin: 0 !important;
+        cursor: pointer !important;
+        transition: all 0.15s ease-in-out;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label p {
+        font-size: 0.88rem !important;
+        font-weight: 600 !important;
+        color: #e2e8f0 !important;
+        margin: 0 !important;
+        white-space: nowrap !important;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) {
+        background: #ef4444 !important;
+        border-color: #ef4444 !important;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) p {
+        color: #ffffff !important;
+        font-weight: 700 !important;
+    }
+    /* 隱藏 radio 圓圈，呈現純正橫向滑動分頁膠囊 */
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label > div:first-child {
+        display: none !important;
+    }
+
+    /* 強制 st.tabs 分頁列維持單列橫向滑動 */
+    div[data-baseweb="tab-list"] {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch !important;
+        scrollbar-width: none;
+    }
+    div[data-baseweb="tab-list"]::-webkit-scrollbar {
+        display: none;
+    }
+    div[data-baseweb="tab-list"] > button {
+        flex: 0 0 auto !important;
+        white-space: nowrap !important;
+    }
+
+    div[data-testid="stButton"] > button {
+        border-radius: 10px;
+        font-weight: 600;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -119,14 +222,16 @@ def _persist_portfolio(records: List[Dict[str, Any]]) -> str:
     return msg
 
 
+NAV_ITEMS = ["📊 帳務", "📈 看盤", "🚀 急拉監控", "🔥 成交量Top50", "🪙 加密貨幣"]
+
 if "portfolio" not in st.session_state:
     st.session_state["portfolio"] = load_ledger(LEDGER_FILE)
 
-if "active_tab" not in st.session_state:
+if "active_tab" not in st.session_state or st.session_state["active_tab"] not in NAV_ITEMS:
     st.session_state["active_tab"] = "📊 帳務"
 
 if "ledger_view_mode" not in st.session_state:
-    st.session_state["ledger_view_mode"] = "all"
+    st.session_state["ledger_view_mode"] = "💰 全部庫存"
 
 if "chart_symbol" not in st.session_state:
     st.session_state["chart_symbol"] = "2330"
@@ -215,7 +320,7 @@ def jump_to_chart(symbol: str, market: str) -> None:
 
 
 # ==============================================================================
-# 頂部標題與四大可點擊資產總覽板塊
+# 頂部標題與 4 大資產總覽板塊（緊湊 2x2 / 4 欄排版，不再縱向堆疊 8 個區塊）
 # ==============================================================================
 usd_twd = cached_usd_twd()
 val_df = cached_portfolio_valuation(portfolio_json_str, usd_twd)
@@ -238,107 +343,67 @@ else:
     tw_total_twd = tw_pnl_twd = 0.0
     usd_total_orig = usd_pnl_orig = 0.0
 
-head_c1, head_c2 = st.columns([3, 1])
-with head_c1:
-    st.markdown("### 📈 台美股＋加密貨幣智能戰情室")
-with head_c2:
-    st.caption(f"💱 即時匯率 USD/TWD：**{usd_twd:.2f}** ｜ 庫存檔數：**{len(st.session_state['portfolio'])}**")
+st.markdown(
+    f"""
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+        <div style="font-size:1.18rem; font-weight:700;">📈 台美股＋加密貨幣智能戰情室</div>
+        <div style="font-size:0.82rem; color:#94a3b8;">💱 USD/TWD：<b>{usd_twd:.2f}</b> ｜ 庫存：<b>{len(st.session_state['portfolio'])}</b> 檔</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-c1, c2, c3, c4 = st.columns(4)
+sign = "+" if total_pnl_twd >= 0 else ""
+pnl_cls = "up-tw" if total_pnl_twd >= 0 else "down-tw"
+tw_sign = "+" if tw_pnl_twd >= 0 else ""
+tw_cls = "up-tw" if tw_pnl_twd >= 0 else "down-tw"
+us_sign = "+" if usd_pnl_orig >= 0 else ""
+us_cls = "up-tw" if usd_pnl_orig >= 0 else "down-tw"
 
-with c1:
-    st.markdown(
-        f"""
+st.markdown(
+    f"""
+    <div class="kpi-grid">
         <div class="kpi-card">
             <div class="kpi-title">💰 總資產市值 (TWD)</div>
             <div class="kpi-value">NT$ {total_twd:,.0f}</div>
-            <div class="kpi-sub">含台股＋海外美元/加密資產折算</div>
+            <div class="kpi-sub" style="color:#94a3b8;">台股＋美元/加密資產折算</div>
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if st.button("查看全部庫存與配置圖 ➔", key="btn_kpi_all", use_container_width=True):
-        st.session_state["active_tab"] = "📊 帳務"
-        st.session_state["ledger_view_mode"] = "all"
-        st.rerun()
-
-with c2:
-    sign = "+" if total_pnl_twd >= 0 else ""
-    pnl_cls = "up-tw" if total_pnl_twd >= 0 else "down-tw"
-    st.markdown(
-        f"""
         <div class="kpi-card">
             <div class="kpi-title">📊 未實現總損益 (TWD)</div>
             <div class="kpi-value {pnl_cls}">{sign}NT$ {total_pnl_twd:,.0f}</div>
-            <div class="kpi-sub {pnl_cls}">總報酬率：{sign}{total_pnl_pct:.2f}%</div>
+            <div class="kpi-sub {pnl_cls}">報酬率：{sign}{total_pnl_pct:.2f}%</div>
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if st.button("查看損益排行與對比圖 ➔", key="btn_kpi_pnl", use_container_width=True):
-        st.session_state["active_tab"] = "📊 帳務"
-        st.session_state["ledger_view_mode"] = "pnl"
-        st.rerun()
-
-with c3:
-    tw_sign = "+" if tw_pnl_twd >= 0 else ""
-    tw_cls = "up-tw" if tw_pnl_twd >= 0 else "down-tw"
-    st.markdown(
-        f"""
         <div class="kpi-card">
             <div class="kpi-title">🇹🇼 台股庫存 (TWD)</div>
             <div class="kpi-value">NT$ {tw_total_twd:,.0f}</div>
-            <div class="kpi-sub {tw_cls}">未實現：{tw_sign}NT$ {tw_pnl_twd:,.0f}</div>
+            <div class="kpi-sub {tw_cls}">損益：{tw_sign}NT$ {tw_pnl_twd:,.0f}</div>
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if st.button("篩選台股與ETF配置 ➔", key="btn_kpi_tw", use_container_width=True):
-        st.session_state["active_tab"] = "📊 帳務"
-        st.session_state["ledger_view_mode"] = "tw"
-        st.rerun()
-
-with c4:
-    us_sign = "+" if usd_pnl_orig >= 0 else ""
-    us_cls = "up-tw" if usd_pnl_orig >= 0 else "down-tw"
-    st.markdown(
-        f"""
         <div class="kpi-card">
-            <div class="kpi-title">🇺🇸 海外 / 美元資產 (USD)</div>
+            <div class="kpi-title">🇺🇸 海外 / 美元 (USD)</div>
             <div class="kpi-value">$ {usd_total_orig:,.2f}</div>
-            <div class="kpi-sub {us_cls}">未實現：{us_sign}$ {usd_pnl_orig:,.2f}</div>
+            <div class="kpi-sub {us_cls}">損益：{us_sign}$ {usd_pnl_orig:,.2f}</div>
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if st.button("篩選美股複委託與加密幣 ➔", key="btn_kpi_usd", use_container_width=True):
-        st.session_state["active_tab"] = "📊 帳務"
-        st.session_state["ledger_view_mode"] = "usd"
-        st.rerun()
-
-st.markdown("---")
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 # ==============================================================================
-# 主導覽列
+# 主功能導覽列（橫向滑動切換頁面，不縱向捲動）
 # ==============================================================================
-NAV_ITEMS = ["📊 帳務", "📈 看盤", "🚀 急拉監控", "🔥 成交量Top50", "🪙 加密貨幣"]
-nav_cols = st.columns(len(NAV_ITEMS))
-for idx, label in enumerate(NAV_ITEMS):
-    with nav_cols[idx]:
-        btn_type = "primary" if st.session_state["active_tab"] == label else "secondary"
-        if st.button(label, key=f"nav_{idx}", type=btn_type, use_container_width=True):
-            st.session_state["active_tab"] = label
-            st.rerun()
-
-active_tab = st.session_state["active_tab"]
+active_tab = st.radio(
+    "功能頁面切換",
+    options=NAV_ITEMS,
+    horizontal=True,
+    label_visibility="collapsed",
+    key="active_tab",
+)
 
 
 # ==============================================================================
 # 分頁 1：📊 帳務
 # ==============================================================================
 if active_tab == "📊 帳務":
-    st.subheader("📊 庫存帳務與資產視覺化")
-
     with st.expander("📂 開啟庫存檔案（選取 .json 備份檔或元大證券 .csv 即自動載入並存檔）", expanded=len(st.session_state["portfolio"]) == 0):
         up_col1, up_col2 = st.columns([2, 1])
         with up_col1:
@@ -370,34 +435,27 @@ if active_tab == "📊 帳務":
             if st.session_state.get("last_save_msg"):
                 st.caption(f"💾 狀態：{st.session_state['last_save_msg']}")
 
-    view_labels = {
-        "all": "💰 全部庫存明細與總資產配置",
-        "pnl": "📊 損益排行榜與紅漲綠跌報酬率對比",
-        "tw": "🇹🇼 台股庫存（上市 / 上櫃 / 主動式 ETF）",
-        "usd": "🇺🇸 海外 / 美元資產（美股複委託＋加密貨幣）",
-    }
-    mode_cols = st.columns(4)
-    for idx, (m_key, m_label) in enumerate(view_labels.items()):
-        with mode_cols[idx]:
-            if st.button(
-                m_label,
-                key=f"vmode_{m_key}",
-                type="primary" if st.session_state["ledger_view_mode"] == m_key else "secondary",
-                use_container_width=True,
-            ):
-                st.session_state["ledger_view_mode"] = m_key
-                st.rerun()
+    # 帳務子檢視模式（同樣採用單列橫向滑動膠囊列）
+    VIEW_MODES = ["💰 全部庫存", "📊 損益排行", "🇹🇼 台股/ETF", "🇺🇸 海外/加密"]
+    if st.session_state["ledger_view_mode"] not in VIEW_MODES:
+        st.session_state["ledger_view_mode"] = "💰 全部庫存"
 
-    view_mode = st.session_state["ledger_view_mode"]
+    view_mode = st.radio(
+        "帳務視角篩選",
+        options=VIEW_MODES,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="ledger_view_mode",
+    )
 
     if val_df.empty:
         st.info("目前尚無庫存資料。您可於上方開啟 `.json` / 元大 `.csv` 檔案，或在下方手動新增持股。")
     else:
-        if view_mode == "tw":
+        if view_mode == "🇹🇼 台股/ETF":
             disp_df = val_df[val_df["市場"] == "TW"].copy()
-        elif view_mode == "usd":
+        elif view_mode == "🇺🇸 海外/加密":
             disp_df = val_df[val_df["市場"].isin(["US", "CRYPTO"])].copy()
-        elif view_mode == "pnl":
+        elif view_mode == "📊 損益排行":
             disp_df = val_df.sort_values("台幣損益(TWD)", ascending=False).copy()
         else:
             disp_df = val_df.sort_values("台幣市值(TWD)", ascending=False).copy()
@@ -406,7 +464,7 @@ if active_tab == "📊 帳務":
             st.warning("此分類目前沒有持有標的。")
         else:
             chart_c1, chart_c2 = st.columns(2)
-            if view_mode == "pnl":
+            if view_mode == "📊 損益排行":
                 with chart_c1:
                     colors_pnl = ["#ef4444" if v >= 0 else "#22c55e" for v in disp_df["台幣損益(TWD)"]]
                     fig_pnl = go.Figure(
@@ -418,7 +476,7 @@ if active_tab == "📊 帳務":
                             textposition="outside",
                         )
                     )
-                    fig_pnl.update_layout(title="未實現損益排行 (TWD)｜紅漲綠跌", height=360, margin=dict(t=45, b=20))
+                    fig_pnl.update_layout(title="未實現損益排行 (TWD)｜紅漲綠跌", height=320, margin=dict(t=40, b=15, l=10, r=10))
                     st.plotly_chart(fig_pnl, use_container_width=True)
 
                 with chart_c2:
@@ -432,11 +490,11 @@ if active_tab == "📊 帳務":
                             textposition="outside",
                         )
                     )
-                    fig_ret.update_layout(title="各檔報酬率對比 (%)", height=360, margin=dict(t=45, b=20))
+                    fig_ret.update_layout(title="各檔報酬率對比 (%)", height=320, margin=dict(t=40, b=15, l=10, r=10))
                     st.plotly_chart(fig_ret, use_container_width=True)
             else:
-                val_col = "原幣市值" if view_mode == "usd" else "台幣市值(TWD)"
-                unit_txt = "USD" if view_mode == "usd" else "TWD"
+                val_col = "原幣市值" if view_mode == "🇺🇸 海外/加密" else "台幣市值(TWD)"
+                unit_txt = "USD" if view_mode == "🇺🇸 海外/加密" else "TWD"
                 with chart_c1:
                     fig_pie = px.pie(
                         disp_df,
@@ -445,7 +503,7 @@ if active_tab == "📊 帳務":
                         title=f"資產配置比例 ({unit_txt})",
                         hole=0.42,
                     )
-                    fig_pie.update_layout(height=360, margin=dict(t=45, b=20))
+                    fig_pie.update_layout(height=320, margin=dict(t=40, b=15, l=10, r=10))
                     st.plotly_chart(fig_pie, use_container_width=True)
 
                 with chart_c2:
@@ -457,7 +515,7 @@ if active_tab == "📊 帳務":
                         title=f"各檔市值分布 ({unit_txt})",
                         text_auto=",.0f" if unit_txt == "TWD" else ",.2f",
                     )
-                    fig_bar.update_layout(height=360, margin=dict(t=45, b=20))
+                    fig_bar.update_layout(height=320, margin=dict(t=40, b=15, l=10, r=10))
                     st.plotly_chart(fig_bar, use_container_width=True)
 
             st.dataframe(
@@ -474,8 +532,6 @@ if active_tab == "📊 帳務":
                     format_func=lambda s: f"{s} - {disp_df.loc[disp_df['代號'] == s, '名稱'].iloc[0]}",
                 )
             with q_c2:
-                st.write("")
-                st.write("")
                 if st.button("📈 一鍵看 K 線", key="ledger_jump_k", use_container_width=True):
                     mkt_sel = disp_df.loc[disp_df["代號"] == pick_row, "市場"].iloc[0]
                     jump_to_chart(pick_row, mkt_sel)
@@ -521,8 +577,6 @@ if active_tab == "📊 帳務":
                 key="del_holding_select",
             )
         with del_c2:
-            st.write("")
-            st.write("")
             if st.button("🗑️ 刪除並自動存檔", key="btn_del_holding", use_container_width=True):
                 updated = [r for r in st.session_state["portfolio"] if r["symbol"] != del_sym]
                 _persist_portfolio(updated)
@@ -533,11 +587,9 @@ if active_tab == "📊 帳務":
 # 分頁 2：📈 看盤
 # ==============================================================================
 elif active_tab == "📈 看盤":
-    st.subheader("📈 專業看盤與多維度價量／趨勢線分析")
-
     top_c1, top_c2, top_c3, top_c4 = st.columns([1.4, 1, 1, 1])
     with top_c1:
-        sym_input = st.text_input("輸入標的代號（台股如 2330 / 美股如 NVDA / 加密幣如 BTC）", value=st.session_state["chart_symbol"])
+        sym_input = st.text_input("標的代號（2330 / NVDA / BTC）", value=st.session_state["chart_symbol"])
     with top_c2:
         mkt_options = ["TW", "US", "CRYPTO"]
         default_mkt_idx = mkt_options.index(st.session_state["chart_market"]) if st.session_state["chart_market"] in mkt_options else 0
@@ -551,26 +603,26 @@ elif active_tab == "📈 看盤":
     st.session_state["chart_symbol"] = sym_input.strip().upper()
     st.session_state["chart_market"] = mkt_input
 
-    st.markdown("#### 📐 價量參考線・趨勢線・技術分析線選擇器")
-    sel_c1, sel_c2, sel_c3 = st.columns(3)
-    with sel_c1:
-        pv_lines = st.multiselect(
-            "價量參考線",
-            options=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線", "最大單根爆量K棒參考線", "昨收 / 開盤參考線"],
-            default=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線"],
-        )
-    with sel_c2:
-        trend_lines = st.multiselect(
-            "趨勢線與通道",
-            options=["線性回歸趨勢線 (±1.5σ)", "自動高低點壓力/支撐趨勢線", "費波那契回檔線 (0.236~0.786)", "布林通道 (20, 2σ)"],
-            default=["線性回歸趨勢線 (±1.5σ)"],
-        )
-    with sel_c3:
-        ma_sub_lines = st.multiselect(
-            "均線與副圖指標（可同時多選副圖）",
-            options=["MA5/10/20/60", "EMA12/26", "成交量 + 5均量", "MACD", "KD (9,3,3)", "RSI (14)"],
-            default=["MA5/10/20/60", "成交量 + 5均量", "MACD"],
-        )
+    with st.expander("📐 價量參考線・趨勢線・技術分析線選擇器", expanded=False):
+        sel_c1, sel_c2, sel_c3 = st.columns(3)
+        with sel_c1:
+            pv_lines = st.multiselect(
+                "價量參考線",
+                options=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線", "最大單根爆量K棒參考線", "昨收 / 開盤參考線"],
+                default=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線"],
+            )
+        with sel_c2:
+            trend_lines = st.multiselect(
+                "趨勢線與通道",
+                options=["線性回歸趨勢線 (±1.5σ)", "自動高低點壓力/支撐趨勢線", "費波那契回檔線 (0.236~0.786)", "布林通道 (20, 2σ)"],
+                default=["線性回歸趨勢線 (±1.5σ)"],
+            )
+        with sel_c3:
+            ma_sub_lines = st.multiselect(
+                "均線與副圖指標（可同時多選副圖）",
+                options=["MA5/10/20/60", "EMA12/26", "成交量 + 5均量", "MACD", "KD (9,3,3)", "RSI (14)"],
+                default=["MA5/10/20/60", "成交量 + 5均量", "MACD"],
+            )
 
     raw_df = fetch_ohlcv(sym_input, mkt_input, interval=interval_input, period=period_input)
     if raw_df.empty or len(raw_df) < 5:
@@ -621,31 +673,31 @@ elif active_tab == "📈 看盤":
             fig.add_trace(go.Scatter(x=df.index, y=df["VWAP"], mode="lines", name="VWAP", line=dict(width=2, color="#eab308")), row=1, col=1)
 
         if "POC 籌碼最大量價位線" in pv_lines:
-            fig.add_hline(y=pv_info["poc"], line_dash="dash", line_color="#f97316", annotation_text=f"POC 籌碼密集 {pv_info['poc']}", row=1, col=1)
+            fig.add_hline(y=pv_info["poc"], line_dash="dash", line_color="#f97316", annotation_text=f"POC {pv_info['poc']}", row=1, col=1)
 
         if "最大單根爆量K棒參考線" in pv_lines:
-            fig.add_hline(y=pv_info["max_vol_close"], line_dash="dashdot", line_color="#ec4899", annotation_text=f"爆量K收盤 {pv_info['max_vol_close']}", row=1, col=1)
+            fig.add_hline(y=pv_info["max_vol_close"], line_dash="dashdot", line_color="#ec4899", annotation_text=f"爆量K {pv_info['max_vol_close']}", row=1, col=1)
 
         if "昨收 / 開盤參考線" in pv_lines:
             fig.add_hline(y=pv_info["prev_close"], line_dash="dot", line_color="#94a3b8", annotation_text=f"昨收 {pv_info['prev_close']}", row=1, col=1)
             fig.add_hline(y=pv_info["day_open"], line_dash="dot", line_color="#60a5fa", annotation_text=f"開盤 {pv_info['day_open']}", row=1, col=1)
 
         if "線性回歸趨勢線 (±1.5σ)" in trend_lines:
-            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_mid"], mode="lines", name="線性回歸中軸", line=dict(width=1.6, color="#38bdf8")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_upper"], mode="lines", name="+1.5σ 通道上緣", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_lower"], mode="lines", name="-1.5σ 通道下緣", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_mid"], mode="lines", name="回歸中軸", line=dict(width=1.6, color="#38bdf8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_upper"], mode="lines", name="+1.5σ", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_lower"], mode="lines", name="-1.5σ", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
 
         if "自動高低點壓力/支撐趨勢線" in trend_lines:
-            fig.add_trace(go.Scatter(x=df.index, y=tr_info["res_line"], mode="lines", name="自動壓力趨勢線", line=dict(width=1.5, dash="dash", color="#f87171")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=tr_info["sup_line"], mode="lines", name="自動支撐趨勢線", line=dict(width=1.5, dash="dash", color="#4ade80")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["res_line"], mode="lines", name="壓力線", line=dict(width=1.5, dash="dash", color="#f87171")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["sup_line"], mode="lines", name="支撐線", line=dict(width=1.5, dash="dash", color="#4ade80")), row=1, col=1)
 
         if "費波那契回檔線 (0.236~0.786)" in trend_lines:
             for fib_name, fib_val in tr_info["fib"].items():
                 fig.add_hline(y=fib_val, line_dash="dot", line_width=1, line_color="#c084fc", annotation_text=f"{fib_name}: {fib_val}", row=1, col=1)
 
         if "布林通道 (20, 2σ)" in trend_lines:
-            fig.add_trace(go.Scatter(x=df.index, y=df["BB_UPPER"], mode="lines", name="BB 上軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df.index, y=df["BB_LOWER"], mode="lines", name="BB 下軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df["BB_UPPER"], mode="lines", name="BB上軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df["BB_LOWER"], mode="lines", name="BB下軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
 
         for idx_p, panel_name in enumerate(sub_panels, start=2):
             if panel_name == "成交量 + 5均量":
@@ -668,10 +720,10 @@ elif active_tab == "📈 看盤":
                 fig.add_hline(y=30, line_dash="dot", line_color="#22c55e", row=idx_p, col=1)
 
         fig.update_layout(
-            height=520 + 130 * len(sub_panels),
+            height=480 + 120 * len(sub_panels),
             xaxis_rangeslider_visible=False,
             template="plotly_dark",
-            margin=dict(t=35, b=20, l=20, r=20),
+            margin=dict(t=30, b=15, l=10, r=10),
             legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
         )
         st.plotly_chart(fig, use_container_width=True)
@@ -681,8 +733,6 @@ elif active_tab == "📈 看盤":
 # 分頁 3：🚀 急拉監控
 # ==============================================================================
 elif active_tab == "🚀 急拉監控":
-    st.subheader("🚀 盤中急拉動能監控（漲幅動能＋日內振幅＋近高點強度）")
-
     sub_tw, sub_us = st.tabs(["🇹🇼 台股急拉監控", "🇺🇸 美股急拉監控"])
 
     with sub_tw:
@@ -693,7 +743,7 @@ elif active_tab == "🚀 急拉監控":
         else:
             sc1, sc2 = st.columns([2, 1])
             with sc1:
-                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（台股前15強）", key="scan_tw_5m"):
+                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（台股前15強）", key="scan_tw_5m", use_container_width=True):
                     with st.spinner("正在掃描最新 3 根 5分K 斜率與量能..."):
                         slope_df = scan_15m_5m_slope(tw_surge["代號"].tolist(), market="TW")
                     if not slope_df.empty:
@@ -701,7 +751,7 @@ elif active_tab == "🚀 急拉監控":
                     else:
                         st.info("目前非盤中或暫無 5分K 分時資料。")
             with sc2:
-                pick_tw = st.selectbox("一鍵跳轉看 K 線", tw_surge["代號"].tolist(), key="surge_pick_tw")
+                pick_tw = st.selectbox("一鍵跳轉看 K 線", tw_surge["代號"].tolist(), key="surge_pick_tw", label_visibility="collapsed")
                 if st.button("📈 看台股 K 線", key="surge_btn_tw", use_container_width=True):
                     jump_to_chart(pick_tw, "TW")
                     st.rerun()
@@ -716,7 +766,7 @@ elif active_tab == "🚀 急拉監控":
         else:
             sc1, sc2 = st.columns([2, 1])
             with sc1:
-                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（美股前15強）", key="scan_us_5m"):
+                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（美股前15強）", key="scan_us_5m", use_container_width=True):
                     with st.spinner("正在掃描美股最新 3 根 5分K 斜率與量能..."):
                         slope_us_df = scan_15m_5m_slope(us_surge["代號"].tolist(), market="US")
                     if not slope_us_df.empty:
@@ -724,7 +774,7 @@ elif active_tab == "🚀 急拉監控":
                     else:
                         st.info("暫無美股 5分K 分時資料。")
             with sc2:
-                pick_us = st.selectbox("一鍵跳轉看 K 線", us_surge["代號"].tolist(), key="surge_pick_us")
+                pick_us = st.selectbox("一鍵跳轉看 K 線", us_surge["代號"].tolist(), key="surge_pick_us", label_visibility="collapsed")
                 if st.button("📈 看美股 K 線", key="surge_btn_us", use_container_width=True):
                     jump_to_chart(pick_us, "US")
                     st.rerun()
@@ -736,8 +786,6 @@ elif active_tab == "🚀 急拉監控":
 # 分頁 4：🔥 成交量Top50
 # ==============================================================================
 elif active_tab == "🔥 成交量Top50":
-    st.subheader("🔥 當日成交量前 50 大排行榜")
-
     vol_tw_tab, vol_us_tab = st.tabs(["🇹🇼 台股成交量前50大（張）", "🇺🇸 美股成交量前50大（百萬股）"])
 
     with vol_tw_tab:
@@ -759,7 +807,7 @@ elif active_tab == "🔥 成交量Top50":
                     textposition="outside",
                 )
             )
-            fig_vtw.update_layout(title="台股前 15 大成交量長條圖 (張)｜紅漲綠跌", height=360, margin=dict(t=45, b=20))
+            fig_vtw.update_layout(title="台股前 15 大成交量長條圖 (張)｜紅漲綠跌", height=320, margin=dict(t=40, b=15, l=10, r=10))
             st.plotly_chart(fig_vtw, use_container_width=True)
 
             vc1, vc2 = st.columns([3, 1])
@@ -769,10 +817,9 @@ elif active_tab == "🔥 成交量Top50":
                     options=top50_tw["代號"].tolist(),
                     format_func=lambda s: f"{s} - {top50_tw.loc[top50_tw['代號'] == s, '名稱'].iloc[0]}",
                     key="vol_pick_tw",
+                    label_visibility="collapsed",
                 )
             with vc2:
-                st.write("")
-                st.write("")
                 if st.button("📈 看 K 線", key="vol_btn_tw", use_container_width=True):
                     jump_to_chart(sel_vtw, "TW")
                     st.rerun()
@@ -798,15 +845,13 @@ elif active_tab == "🔥 成交量Top50":
                     textposition="outside",
                 )
             )
-            fig_vus.update_layout(title="美股前 15 大成交量長條圖 (百萬股)", height=360, margin=dict(t=45, b=20))
+            fig_vus.update_layout(title="美股前 15 大成交量長條圖 (百萬股)", height=320, margin=dict(t=40, b=15, l=10, r=10))
             st.plotly_chart(fig_vus, use_container_width=True)
 
             uc1, uc2 = st.columns([3, 1])
             with uc1:
-                sel_vus = st.selectbox("從美股前 50 大選擇標的看 K 線", options=top50_us["代號"].tolist(), key="vol_pick_us")
+                sel_vus = st.selectbox("從美股前 50 大選擇標的看 K 線", options=top50_us["代號"].tolist(), key="vol_pick_us", label_visibility="collapsed")
             with uc2:
-                st.write("")
-                st.write("")
                 if st.button("📈 看 K 線", key="vol_btn_us", use_container_width=True):
                     jump_to_chart(sel_vus, "US")
                     st.rerun()
@@ -818,8 +863,6 @@ elif active_tab == "🔥 成交量Top50":
 # 分頁 5：🪙 加密貨幣
 # ==============================================================================
 elif active_tab == "🪙 加密貨幣":
-    st.subheader("🪙 加密貨幣即時追蹤（USD / TWD 雙報價）")
-
     cc1, cc2, cc3 = st.columns([2, 1, 1])
     with cc1:
         new_coin = st.text_input("新增追蹤幣種（如 NEAR、APT、PEPE，按 Enter 新增）", key="add_coin_input")
@@ -829,10 +872,10 @@ elif active_tab == "🪙 加密貨幣":
                 st.session_state["custom_cryptos"].append(c_up)
                 st.rerun()
     with cc2:
-        auto_refresh = st.toggle("⚡ 開啟 3 秒即時跳動更新", value=False)
+        auto_refresh = st.toggle("⚡ 3 秒即時跳動更新", value=False)
     with cc3:
-        pick_coin = st.selectbox("選擇幣種看技術線圖", st.session_state["custom_cryptos"], key="crypto_pick")
-        if st.button("📈 切換全套技術看盤", key="crypto_jump_btn", use_container_width=True):
+        pick_coin = st.selectbox("選擇幣種看技術線圖", st.session_state["custom_cryptos"], key="crypto_pick", label_visibility="collapsed")
+        if st.button("📈 切換技術看盤", key="crypto_jump_btn", use_container_width=True):
             jump_to_chart(pick_coin, "CRYPTO")
             st.rerun()
 
