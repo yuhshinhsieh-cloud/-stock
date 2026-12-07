@@ -652,10 +652,14 @@ with tab_kline:
             m3.metric("14日 RSI", f"{ind['RSI_14']}", ind["RSI_interpretation"])
 
             st.markdown("**🟢 關鍵支撐位（低接 / 停損參考）**")
-            st.dataframe(pd.DataFrame(ta["support_levels_nearest_first"]) or pd.DataFrame([{"提示": "無低於現價支撐"}]), use_container_width=True, hide_index=True)
+            sup_list = ta.get("support_levels_nearest_first") or []
+            sup_df = pd.DataFrame(sup_list) if len(sup_list) > 0 else pd.DataFrame([{"提示": "無低於現價支撐"}])
+            st.dataframe(sup_df, use_container_width=True, hide_index=True)
 
             st.markdown("**🔴 關鍵壓力位（減碼 / 停利參考）**")
-            st.dataframe(pd.DataFrame(ta["resistance_levels_nearest_first"]) or pd.DataFrame([{"提示": "無高於現價壓力"}]), use_container_width=True, hide_index=True)
+            res_list = ta.get("resistance_levels_nearest_first") or []
+            res_df = pd.DataFrame(res_list) if len(res_list) > 0 else pd.DataFrame([{"提示": "無高於現價壓力"}])
+            st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------
 # 分頁 3：下單試算指令卡、成交記帳與 CSV 同步
