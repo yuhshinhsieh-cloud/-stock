@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import math
@@ -52,7 +53,7 @@ def _clean_json(obj: Any) -> Any:
     return str(obj)
 
 
-# 常見台股上市/上櫃權值股與熱門 ETF 中文名稱對照表
+# 常見台股上市/上櫃權值股、高股息與主動式 ETF 中文名稱對照表
 TW_STOCK_NAMES: dict[str, str] = {
     "2330": "台積電", "2317": "鴻海", "2454": "聯發科", "2308": "台達電",
     "2382": "廣達", "2881": "富邦金", "2882": "國泰金", "2891": "中信金",
@@ -83,6 +84,19 @@ TW_STOCK_NAMES: dict[str, str] = {
     "00632R": "元大台灣50反1", "00679B": "元大美債20年",
     "00687B": "國泰20年美債", "00720B": "元大投資級公司債",
     "00751B": "元大AAA至A公司債", "00937B": "群益ESG投等債20+",
+    # 台灣主動式 ETF (00400A ~ 00409A / 00980A ~ 00989A)
+    "00400A": "主動式台股ETF (00400A)",
+    "00401A": "主動式台股ETF (00401A)",
+    "00402A": "主動式台股ETF (00402A)",
+    "00403A": "主動式台股ETF (00403A)",
+    "00404A": "主動式台股ETF (00404A)",
+    "00405A": "主動式台股ETF (00405A)",
+    "00980A": "主動野村臺灣優選",
+    "00981A": "主動統一台股增長",
+    "00982A": "主動群益台灣強棒",
+    "00983A": "主動中信ARK創新",
+    "00984A": "主動安聯台灣高息",
+    "00985A": "主動野村台灣50",
 }
 
 US_STOCK_NAMES: dict[str, str] = {
@@ -96,6 +110,7 @@ US_STOCK_NAMES: dict[str, str] = {
     "QQQ": "Invesco QQQ (納指100)", "VTI": "Vanguard 美股全市場",
     "SOXX": "iShares 半導體 ETF", "SMH": "VanEck 半導體 ETF",
     "TLT": "iShares 20年美債 ETF", "BRK.B": "波克夏海瑟威 B",
+    "PL": "Planet Labs", "CRWV": "CoreWeave", "ONDS": "Ondas Holdings", "SPCX": "SPAC and New Issue ETF",
 }
 
 CRYPTO_NAMES: dict[str, str] = {
@@ -125,7 +140,7 @@ def normalize_symbol(symbol: str) -> str:
 
 
 def detect_market(symbol: str) -> str:
-    """自動判斷台股 (TW)、加密貨幣 (CRYPTO) 或美股 (US)"""
+    """自動判斷台股 (TW，含 00403A 等主動式 ETF)、加密貨幣 (CRYPTO) 或美股 (US)"""
     raw = symbol.strip().upper()
     sym = normalize_symbol(raw)
     if raw.endswith("-USD") or raw.endswith("USDT") or sym in CRYPTO_NAMES:
@@ -138,15 +153,17 @@ def detect_market(symbol: str) -> str:
 @dataclass
 class RiskConfig:
     tw_max_order_amount: float = 500000.0
-    tw_max_order_qty: float = 5.0
+    tw_max_order_qty: float = 20.0
     tw_allowed_symbols: tuple = (
         "2330", "2317", "2454", "2881", "2882",
         "0050", "0056", "00878", "00919", "006208", "00679B", "00687B",
+        "00400A", "00401A", "00402A", "00403A", "00404A", "00980A", "00981A", "00982A",
     )
     us_max_order_amount: float = 15000.0
     us_max_order_qty: float = 100.0
     us_allowed_symbols: tuple = (
         "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "TSM", "VOO", "QQQ", "SPY", "BTC", "ETH",
+        "PL", "CRWV", "ONDS", "SPCX",
     )
     max_price_deviation: float = 0.05
 
@@ -198,10 +215,35 @@ class RiskGuard:
 class PortfolioManager:
     def __init__(self, ledger_path: str = "yuanta_portfolio_ledger.json"):
         self.ledger_path = Path(ledger_path)
-        if not self.ledger_path.exists():
-            self.save_raw_ledger({"updated_at": "", "holdings": {}, "trade_history": []})
+        self._bootstrap_ledger()
 
-    def load_raw_ledger(self) -> dict:
+    def _bootstrap_ledger(self) -> None:
+        """啟動時若本地無帳本或為空，依序嘗試從 Streamlit Secrets / GitHub Repo 自動還原，避免重啟資料丟失"""
+        cur = self._read_local_file()
+        if cur and cur.get("holdings"):
+            return
+
+        # 1. 嘗試從 Secrets 的 PORTFOLIO_BACKUP_JSON 還原
+        secret_backup = get_secret("PORTFOLIO_BACKUP_JSON")
+        if secret_backup:
+            try:
+                parsed = json.loads(secret_backup)
+                if isinstance(parsed, dict) and parsed.get("holdings"):
+                    self._write_local_file(parsed)
+                    return
+            except Exception:
+                pass
+
+        # 2. 嘗試從 GitHub Repo 讀取最新備份檔
+        gh_data = self._pull_from_github()
+        if gh_data and gh_data.get("holdings"):
+            self._write_local_file(gh_data)
+            return
+
+        if not self.ledger_path.exists():
+            self._write_local_file({"updated_at": "", "holdings": {}, "trade_history": []})
+
+    def _read_local_file(self) -> dict | None:
         try:
             if self.ledger_path.exists():
                 data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
@@ -210,11 +252,130 @@ class PortfolioManager:
                     return data
         except Exception:
             pass
-        return {"updated_at": "", "holdings": {}, "trade_history": []}
+        return None
 
-    def save_raw_ledger(self, data: dict) -> None:
+    def _write_local_file(self, data: dict) -> None:
         data["updated_at"] = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S")
         self.ledger_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _pull_from_github(self) -> dict | None:
+        token = get_secret("GITHUB_TOKEN")
+        repo = get_secret("GITHUB_REPO", "yuhshinhsieh-cloud/-stock")
+        if not token or not repo:
+            return None
+        url = f"https://api.github.com/repos/{repo}/contents/yuanta_portfolio_ledger.json"
+        try:
+            resp = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                timeout=6,
+            )
+            if resp.status_code == 200:
+                content_b64 = resp.json().get("content", "")
+                raw_json = base64.b64decode(content_b64).decode("utf-8")
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict) and "holdings" in parsed:
+                    parsed.setdefault("trade_history", [])
+                    return parsed
+        except Exception:
+            pass
+        return None
+
+    def _push_to_github(self, data: dict) -> tuple[bool, str]:
+        """若已設定 GITHUB_TOKEN，每次帳務異動自動同步回 GitHub 倉庫，重啟永不丟失"""
+        token = get_secret("GITHUB_TOKEN")
+        repo = get_secret("GITHUB_REPO", "yuhshinhsieh-cloud/-stock")
+        if not token or not repo:
+            return False, "未設定 GITHUB_TOKEN"
+        url = f"https://api.github.com/repos/{repo}/contents/yuanta_portfolio_ledger.json"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+        try:
+            sha = None
+            get_resp = requests.get(url, headers=headers, timeout=6)
+            if get_resp.status_code == 200:
+                sha = get_resp.json().get("sha")
+            payload = {
+                "message": f"Auto backup portfolio ledger ({data.get('updated_at', '')})",
+                "content": base64.b64encode(
+                    json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+                ).decode("ascii"),
+            }
+            if sha:
+                payload["sha"] = sha
+            put_resp = requests.put(url, headers=headers, json=payload, timeout=8)
+            if put_resp.status_code in (200, 201):
+                return True, "已同步備份至 GitHub"
+            return False, f"GitHub 同步失敗 ({put_resp.status_code})"
+        except Exception as e:
+            return False, f"GitHub 連線異常: {e}"
+
+    def load_raw_ledger(self) -> dict:
+        data = self._read_local_file()
+        if data is not None:
+            # 自動修正歷史誤判的台股代號市場別（例如 00403A）
+            changed = False
+            for sym, info in data.get("holdings", {}).items():
+                true_mkt = detect_market(sym)
+                if true_mkt == "TW" and info.get("market") != "TW":
+                    info["market"] = "TW"
+                    changed = True
+            if changed:
+                self._write_local_file(data)
+            return data
+        return {"updated_at": "", "holdings": {}, "trade_history": []}
+
+    def save_raw_ledger(self, data: dict) -> tuple[bool, str]:
+        self._write_local_file(data)
+        return self._push_to_github(data)
+
+    def upsert_holding_direct(
+        self, symbol: str, quantity: float, avg_cost: float, market: str | None = None
+    ) -> dict:
+        """直接新增或修改單筆持股（或數量填 0 刪除），並自動同步雲端備份"""
+        sym = normalize_symbol(symbol)
+        if not sym:
+            return {"status": "error", "message": "請輸入有效的股票或 ETF 代號"}
+        mkt = market if market in ("TW", "US", "CRYPTO") else detect_market(sym)
+        ledger = self.load_raw_ledger()
+        holdings = ledger["holdings"]
+
+        if quantity <= 0:
+            removed = holdings.pop(sym, None)
+            gh_ok, gh_msg = self.save_raw_ledger(ledger)
+            return {
+                "status": "deleted" if removed else "not_found",
+                "symbol": sym,
+                "cloud_sync": gh_msg if gh_ok else "本地已更新（建議於設定頁複製備份碼）",
+            }
+
+        if avg_cost <= 0:
+            return {"status": "error", "message": "成本均價必須大於 0"}
+
+        holdings[sym] = {
+            "market": mkt,
+            "quantity": round(float(quantity), 6),
+            "avg_cost": round(float(avg_cost), 4),
+        }
+        ledger["trade_history"].append(
+            {
+                "time": datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"),
+                "symbol": sym,
+                "market": mkt,
+                "action": "Set",
+                "price": round(float(avg_cost), 4),
+                "quantity": round(float(quantity), 6),
+                "fee": 0.0,
+            }
+        )
+        gh_ok, gh_msg = self.save_raw_ledger(ledger)
+        return {
+            "status": "saved",
+            "symbol": sym,
+            "market": mkt,
+            "quantity": holdings[sym]["quantity"],
+            "avg_cost": holdings[sym]["avg_cost"],
+            "cloud_sync": gh_msg if gh_ok else "本地已儲存（建議於設定頁複製備份碼以防重啟遺失）",
+        }
 
     def record_trade(
         self, symbol: str, action: str, price: float, quantity: float, fee: float = 0.0
@@ -269,7 +430,7 @@ class PortfolioManager:
                 "fee": fee,
             }
         )
-        self.save_raw_ledger(ledger)
+        gh_ok, gh_msg = self.save_raw_ledger(ledger)
         return {
             "status": "updated",
             "symbol": sym,
@@ -277,6 +438,7 @@ class PortfolioManager:
             "action": act,
             "remaining_quantity": holdings.get(sym, {}).get("quantity", 0.0),
             "avg_cost": holdings.get(sym, {}).get("avg_cost", 0.0),
+            "cloud_sync": gh_msg if gh_ok else "本地已更新",
         }
 
     def import_from_csv(self, file_bytes: bytes, dry_run: bool = False) -> dict:
@@ -348,8 +510,13 @@ class PortfolioManager:
         if not dry_run:
             ledger = self.load_raw_ledger()
             ledger["holdings"] = parsed_holdings
-            self.save_raw_ledger(ledger)
-            return {"status": "synced", "count": len(parsed_holdings), "holdings": parsed_holdings}
+            gh_ok, gh_msg = self.save_raw_ledger(ledger)
+            return {
+                "status": "synced",
+                "count": len(parsed_holdings),
+                "holdings": parsed_holdings,
+                "cloud_sync": gh_msg if gh_ok else "本地已更新",
+            }
 
         return {"status": "preview", "count": len(parsed_holdings), "holdings": parsed_holdings}
 
@@ -381,7 +548,6 @@ class UnifiedMobileAgentService:
             raw = resp.json()
             if not isinstance(raw, list) or len(raw) < 10:
                 return pd.DataFrame()
-            # Coinbase 格式: [time, low, high, open, close, volume]（新到舊）
             rows = []
             for item in reversed(raw):
                 if len(item) >= 6:
@@ -417,7 +583,6 @@ class UnifiedMobileAgentService:
         if cached and (now - cached[0]) < ttl:
             return cached[2], cached[1].copy()
 
-        # 加密貨幣優先走 Coinbase 交易所級毫秒快取 API
         if market == "CRYPTO":
             cb_df = self._fetch_coinbase_candles(sym, interval)
             if not cb_df.empty and len(cb_df) >= 15:
@@ -441,9 +606,8 @@ class UnifiedMobileAgentService:
             try:
                 tk = yf.Ticker(yf_sym)
                 df = tk.history(period=period, interval=interval, auto_adjust=False)
-                if df is not None and not df.empty and len(df) >= 2:
+                if df is not None and not df.empty and len(df) >= 1:
                     df = df.dropna(subset=["Close"]).copy()
-                    # 統一轉換時區以正確顯示 K 棒時間
                     if df.index.tz is not None:
                         target_tz = "America/New_York" if market == "US" else "Asia/Taipei"
                         df.index = df.index.tz_convert(target_tz)
@@ -586,34 +750,30 @@ class UnifiedMobileAgentService:
         period = "1d" if (market == "CRYPTO" and interval == "1m") else valid_intervals[interval]
 
         yf_sym, df = self._resolve_yf_ticker_and_history(sym, period=period, interval=interval)
-        if df.empty or len(df) < 10:
+        if df.empty or len(df) < 5:
             return {
                 "status": "error",
-                "message": f"查無 {sym} 的 {interval} K線資料（台股盤後或休市時可先切換至日K查看）。",
+                "message": f"查無 {sym} 的 {interval} K線資料（新掛牌 ETF 或休市時可先切換至「📅 日K」查看）。",
             }
 
         meta = self._get_stock_metadata(sym, yf_sym)
         df = df.copy()
 
-        # 1. 均線系統
         df["MA5"] = df["Close"].rolling(5).mean()
         df["MA10"] = df["Close"].rolling(10).mean()
         df["MA20"] = df["Close"].rolling(20).mean()
         df["MA60"] = df["Close"].rolling(60).mean()
 
-        # 2. 布林通道 (20, 2)
         bb_std = df["Close"].rolling(20).std()
         df["BB_UPPER"] = df["MA20"] + 2.0 * bb_std
         df["BB_LOWER"] = df["MA20"] - 2.0 * bb_std
 
-        # 3. 14 期 RSI
         delta = df["Close"].diff()
         gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
         loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
         rs = gain / loss.replace(0, np.nan)
         df["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
 
-        # 4. KD 隨機指標 (9, 3, 3)
         low_9 = df["Low"].rolling(9).min()
         high_9 = df["High"].rolling(9).max()
         rsv = ((df["Close"] - low_9) / (high_9 - low_9).replace(0, np.nan) * 100.0).fillna(50.0)
@@ -626,24 +786,20 @@ class UnifiedMobileAgentService:
         df["K9"] = k_vals
         df["D9"] = d_vals
 
-        # 5. MACD (12, 26, 9)
         ema12 = df["Close"].ewm(span=12, adjust=False).mean()
         ema26 = df["Close"].ewm(span=26, adjust=False).mean()
         df["DIF"] = ema12 - ema26
         df["MACD_SIG"] = df["DIF"].ewm(span=9, adjust=False).mean()
         df["MACD_OSC"] = df["DIF"] - df["MACD_SIG"]
-
-        # 6. 5期均量與量比
         df["VOL_MA5"] = df["Volume"].rolling(5).mean()
 
         latest = df.iloc[-1]
-        prev = df.iloc[-2]
+        prev = df.iloc[-2] if len(df) >= 2 else latest
         close_p = float(latest["Close"])
         prev_close = float(prev["Close"])
         bar_chg = close_p - prev_close
         bar_chg_pct = (bar_chg / prev_close * 100.0) if prev_close > 0 else 0.0
 
-        # 取得當日/當期基準價計算漲跌
         if interval == "1d":
             ref_close = prev_close
         else:
@@ -823,7 +979,6 @@ class UnifiedMobileAgentService:
         }
 
     def get_chart_data(self, symbol: str) -> dict:
-        """預設取得日 K 線與完整技術指標"""
         return self.get_intraday_or_daily_chart_data(symbol, interval="1d")
 
     def get_technical_indicators(self, symbol: str) -> dict:
@@ -842,7 +997,9 @@ class UnifiedMobileAgentService:
         total_cost_twd = 0.0
 
         for sym, info in raw_holdings.items():
-            market = info.get("market") or detect_market(sym)
+            # 強制以 detect_market 校正台股代號（如 00403A）
+            detected = detect_market(sym)
+            market = "TW" if detected == "TW" else (info.get("market") or detected)
             qty = float(info.get("quantity", 0.0))
             avg_cost = float(info.get("avg_cost", 0.0))
             if qty <= 0:
