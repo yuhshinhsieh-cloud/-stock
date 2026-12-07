@@ -60,7 +60,7 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# 樣式規範：還原緊湊戰情室排版 ＋ 強制橫向滑動分頁列（禁止手機端縱向堆疊）
+# 樣式規範：還原緊湊戰情室排版 ＋ 單列橫向滑動分頁膠囊列（禁止折行與縱向堆疊）
 # ==============================================================================
 st.markdown(
     """
@@ -120,11 +120,12 @@ st.markdown(
     .up-tw { color: #ef4444; font-weight: 700; }
     .down-tw { color: #22c55e; font-weight: 700; }
 
-    /* 強制所有橫向 Radio 導覽列維持「單列橫向滑動」，絕不縱向折行堆疊 */
+    /* 強制所有橫向 Radio 導覽列維持「單列不折行橫向滑動膠囊」 */
     div[data-testid="stRadio"] > div[role="radiogroup"] {
         display: flex !important;
         flex-direction: row !important;
         flex-wrap: nowrap !important;
+        align-items: center !important;
         overflow-x: auto !important;
         overflow-y: hidden !important;
         -webkit-overflow-scrolling: touch !important;
@@ -135,35 +136,44 @@ st.markdown(
     div[data-testid="stRadio"] > div[role="radiogroup"]::-webkit-scrollbar {
         display: none;
     }
-    div[data-testid="stRadio"] > div[role="radiogroup"] > label {
+    div[data-testid="stRadio"] label[data-baseweb="radio"] {
         flex: 0 0 auto !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
         white-space: nowrap !important;
+        word-break: keep-all !important;
         background: #1e293b !important;
         border: 1px solid #334155 !important;
         border-radius: 999px !important;
-        padding: 6px 14px !important;
+        padding: 7px 14px !important;
         margin: 0 !important;
         cursor: pointer !important;
         transition: all 0.15s ease-in-out;
     }
-    div[data-testid="stRadio"] > div[role="radiogroup"] > label p {
+    /* 隱藏原生 radio 圓圈（相容所有 Streamlit 版本 DOM 結構） */
+    div[data-testid="stRadio"] label[data-baseweb="radio"] > div:not([data-testid="stMarkdownContainer"]),
+    div[data-testid="stRadio"] label[data-baseweb="radio"] input[type="radio"] {
+        display: none !important;
+    }
+    div[data-testid="stRadio"] label[data-baseweb="radio"] [data-testid="stMarkdownContainer"],
+    div[data-testid="stRadio"] label[data-baseweb="radio"] p {
         font-size: 0.88rem !important;
         font-weight: 600 !important;
         color: #e2e8f0 !important;
         margin: 0 !important;
+        padding: 0 !important;
         white-space: nowrap !important;
+        word-break: keep-all !important;
+        line-height: 1.2 !important;
     }
-    div[data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) {
+    div[data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) {
         background: #ef4444 !important;
         border-color: #ef4444 !important;
     }
-    div[data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) p {
+    div[data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) p {
         color: #ffffff !important;
         font-weight: 700 !important;
-    }
-    /* 隱藏 radio 圓圈，呈現純正橫向滑動分頁膠囊 */
-    div[data-testid="stRadio"] > div[role="radiogroup"] > label > div:first-child {
-        display: none !important;
     }
 
     /* 強制 st.tabs 分頁列維持單列橫向滑動 */
@@ -226,6 +236,10 @@ NAV_ITEMS = ["📊 帳務", "📈 看盤", "🚀 急拉監控", "🔥 成交量T
 
 if "portfolio" not in st.session_state:
     st.session_state["portfolio"] = load_ledger(LEDGER_FILE)
+
+# 在 st.radio 建立之前套用待切換分頁，避免 StreamlitWidgetAlreadyInstantiatedError
+if st.session_state.get("_pending_active_tab") in NAV_ITEMS:
+    st.session_state["active_tab"] = st.session_state.pop("_pending_active_tab")
 
 if "active_tab" not in st.session_state or st.session_state["active_tab"] not in NAV_ITEMS:
     st.session_state["active_tab"] = "📊 帳務"
@@ -314,13 +328,18 @@ def cached_us_market() -> pd.DataFrame:
 
 
 def jump_to_chart(symbol: str, market: str) -> None:
-    st.session_state["chart_symbol"] = symbol.strip().upper()
-    st.session_state["chart_market"] = market.strip().upper()
-    st.session_state["active_tab"] = "📈 看盤"
+    """搭配 button 的 on_click callback 使用，安全切換至看盤頁並載入指定標的。"""
+    st.session_state["chart_symbol"] = str(symbol).strip().upper()
+    st.session_state["chart_market"] = str(market).strip().upper()
+    st.session_state["_pending_active_tab"] = "📈 看盤"
+    try:
+        st.session_state["active_tab"] = "📈 看盤"
+    except Exception:
+        pass
 
 
 # ==============================================================================
-# 頂部標題與 4 大資產總覽板塊（緊湊 2x2 / 4 欄排版，不再縱向堆疊 8 個區塊）
+# 頂部標題與 4 大資產總覽板塊（緊湊 2x2 / 4 欄排版）
 # ==============================================================================
 usd_twd = cached_usd_twd()
 val_df = cached_portfolio_valuation(portfolio_json_str, usd_twd)
@@ -435,7 +454,6 @@ if active_tab == "📊 帳務":
             if st.session_state.get("last_save_msg"):
                 st.caption(f"💾 狀態：{st.session_state['last_save_msg']}")
 
-    # 帳務子檢視模式（同樣採用單列橫向滑動膠囊列）
     VIEW_MODES = ["💰 全部庫存", "📊 損益排行", "🇹🇼 台股/ETF", "🇺🇸 海外/加密"]
     if st.session_state["ledger_view_mode"] not in VIEW_MODES:
         st.session_state["ledger_view_mode"] = "💰 全部庫存"
@@ -532,10 +550,14 @@ if active_tab == "📊 帳務":
                     format_func=lambda s: f"{s} - {disp_df.loc[disp_df['代號'] == s, '名稱'].iloc[0]}",
                 )
             with q_c2:
-                if st.button("📈 一鍵看 K 線", key="ledger_jump_k", use_container_width=True):
-                    mkt_sel = disp_df.loc[disp_df["代號"] == pick_row, "市場"].iloc[0]
-                    jump_to_chart(pick_row, mkt_sel)
-                    st.rerun()
+                mkt_sel = disp_df.loc[disp_df["代號"] == pick_row, "市場"].iloc[0]
+                st.button(
+                    "📈 一鍵看 K 線",
+                    key="ledger_jump_k",
+                    use_container_width=True,
+                    on_click=jump_to_chart,
+                    args=(pick_row, mkt_sel),
+                )
 
     st.markdown("#### ✍️ 新增 / 更新 / 刪除庫存（每次異動自動存檔）")
     with st.form("add_edit_holding_form", clear_on_submit=True):
@@ -752,9 +774,13 @@ elif active_tab == "🚀 急拉監控":
                         st.info("目前非盤中或暫無 5分K 分時資料。")
             with sc2:
                 pick_tw = st.selectbox("一鍵跳轉看 K 線", tw_surge["代號"].tolist(), key="surge_pick_tw", label_visibility="collapsed")
-                if st.button("📈 看台股 K 線", key="surge_btn_tw", use_container_width=True):
-                    jump_to_chart(pick_tw, "TW")
-                    st.rerun()
+                st.button(
+                    "📈 看台股 K 線",
+                    key="surge_btn_tw",
+                    use_container_width=True,
+                    on_click=jump_to_chart,
+                    args=(pick_tw, "TW"),
+                )
 
             st.dataframe(tw_surge, use_container_width=True)
 
@@ -775,9 +801,13 @@ elif active_tab == "🚀 急拉監控":
                         st.info("暫無美股 5分K 分時資料。")
             with sc2:
                 pick_us = st.selectbox("一鍵跳轉看 K 線", us_surge["代號"].tolist(), key="surge_pick_us", label_visibility="collapsed")
-                if st.button("📈 看美股 K 線", key="surge_btn_us", use_container_width=True):
-                    jump_to_chart(pick_us, "US")
-                    st.rerun()
+                st.button(
+                    "📈 看美股 K 線",
+                    key="surge_btn_us",
+                    use_container_width=True,
+                    on_click=jump_to_chart,
+                    args=(pick_us, "US"),
+                )
 
             st.dataframe(us_surge, use_container_width=True)
 
@@ -820,9 +850,13 @@ elif active_tab == "🔥 成交量Top50":
                     label_visibility="collapsed",
                 )
             with vc2:
-                if st.button("📈 看 K 線", key="vol_btn_tw", use_container_width=True):
-                    jump_to_chart(sel_vtw, "TW")
-                    st.rerun()
+                st.button(
+                    "📈 看 K 線",
+                    key="vol_btn_tw",
+                    use_container_width=True,
+                    on_click=jump_to_chart,
+                    args=(sel_vtw, "TW"),
+                )
 
             st.dataframe(top50_tw, use_container_width=True)
 
@@ -852,9 +886,13 @@ elif active_tab == "🔥 成交量Top50":
             with uc1:
                 sel_vus = st.selectbox("從美股前 50 大選擇標的看 K 線", options=top50_us["代號"].tolist(), key="vol_pick_us", label_visibility="collapsed")
             with uc2:
-                if st.button("📈 看 K 線", key="vol_btn_us", use_container_width=True):
-                    jump_to_chart(sel_vus, "US")
-                    st.rerun()
+                st.button(
+                    "📈 看 K 線",
+                    key="vol_btn_us",
+                    use_container_width=True,
+                    on_click=jump_to_chart,
+                    args=(sel_vus, "US"),
+                )
 
             st.dataframe(top50_us, use_container_width=True)
 
@@ -875,9 +913,13 @@ elif active_tab == "🪙 加密貨幣":
         auto_refresh = st.toggle("⚡ 3 秒即時跳動更新", value=False)
     with cc3:
         pick_coin = st.selectbox("選擇幣種看技術線圖", st.session_state["custom_cryptos"], key="crypto_pick", label_visibility="collapsed")
-        if st.button("📈 切換技術看盤", key="crypto_jump_btn", use_container_width=True):
-            jump_to_chart(pick_coin, "CRYPTO")
-            st.rerun()
+        st.button(
+            "📈 切換技術看盤",
+            key="crypto_jump_btn",
+            use_container_width=True,
+            on_click=jump_to_chart,
+            args=(pick_coin, "CRYPTO"),
+        )
 
     crypto_df = fetch_crypto_quotes(st.session_state["custom_cryptos"], usd_twd)
     if crypto_df.empty:
