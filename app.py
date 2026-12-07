@@ -6,6 +6,7 @@ app.py
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import time
 from typing import Any, Dict, List
@@ -17,24 +18,39 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import streamlit.components.v1 as components
 
-from core_engine import (
-    DEFAULT_CRYPTO_SYMBOLS,
-    LEDGER_FILE,
-    compute_indicators,
-    compute_price_volume_levels,
-    compute_surge_ranking,
-    compute_trendlines_and_fib,
-    fetch_crypto_quotes,
-    fetch_ohlcv,
-    fetch_quote_batch,
-    fetch_tw_market_all,
-    fetch_us_market_all,
-    get_usd_twd_rate,
-    load_ledger,
-    parse_uploaded_portfolio_file,
-    save_ledger,
-    scan_15m_5m_slope,
-)
+# 自動相容載入 core_engine（若誤傳成 core_engine_6.py 亦可自動偵測備援）
+_ce = None
+for _mod_name in ("core_engine", "core_engine_6"):
+    try:
+        _cand = importlib.import_module(_mod_name)
+        if hasattr(_cand, "DEFAULT_CRYPTO_SYMBOLS") and hasattr(_cand, "compute_surge_ranking"):
+            _ce = _cand
+            break
+    except Exception:
+        continue
+
+if _ce is None:
+    st.error(
+        "❌ 找不到最新版本的 `core_engine.py`！請確認 GitHub 倉庫中的 `core_engine.py` 已用最新版覆蓋（注意檔名必須為 `core_engine.py`，不可為 `core_engine_6.py`）。"
+    )
+    st.stop()
+
+DEFAULT_CRYPTO_SYMBOLS = _ce.DEFAULT_CRYPTO_SYMBOLS
+LEDGER_FILE = _ce.LEDGER_FILE
+compute_indicators = _ce.compute_indicators
+compute_price_volume_levels = _ce.compute_price_volume_levels
+compute_surge_ranking = _ce.compute_surge_ranking
+compute_trendlines_and_fib = _ce.compute_trendlines_and_fib
+fetch_crypto_quotes = _ce.fetch_crypto_quotes
+fetch_ohlcv = _ce.fetch_ohlcv
+fetch_quote_batch = _ce.fetch_quote_batch
+fetch_tw_market_all = _ce.fetch_tw_market_all
+fetch_us_market_all = _ce.fetch_us_market_all
+get_usd_twd_rate = _ce.get_usd_twd_rate
+load_ledger = _ce.load_ledger
+parse_uploaded_portfolio_file = _ce.parse_uploaded_portfolio_file
+save_ledger = _ce.save_ledger
+scan_15m_5m_slope = _ce.scan_15m_5m_slope
 
 st.set_page_config(
     page_title="台美股＋加密貨幣智能戰情室",
@@ -110,7 +126,7 @@ if "active_tab" not in st.session_state:
     st.session_state["active_tab"] = "📊 帳務"
 
 if "ledger_view_mode" not in st.session_state:
-    st.session_state["ledger_view_mode"] = "all"  # all | pnl | tw | usd
+    st.session_state["ledger_view_mode"] = "all"
 
 if "chart_symbol" not in st.session_state:
     st.session_state["chart_symbol"] = "2330"
@@ -124,7 +140,6 @@ if "custom_cryptos" not in st.session_state:
 if "last_uploaded_hash" not in st.session_state:
     st.session_state["last_uploaded_hash"] = ""
 
-# 瀏覽器 localStorage 雙向同步保險箱
 portfolio_json_str = json.dumps(st.session_state["portfolio"], ensure_ascii=False)
 components.html(
     f"""
@@ -156,7 +171,6 @@ components.html(
     height=0,
 )
 
-# 若剛從休眠重啟且 URL 帶回 localStorage 保險箱資料，自動還原
 q_params = st.query_params
 if not st.session_state["portfolio"] and "vault_data" in q_params:
     try:
@@ -169,7 +183,7 @@ if not st.session_state["portfolio"] and "vault_data" in q_params:
 
 
 # ==============================================================================
-# 5. 快取行情查詢輔助函數
+# 快取行情查詢輔助函數
 # ==============================================================================
 @st.cache_data(ttl=120, show_spinner=False)
 def cached_usd_twd() -> float:
@@ -201,7 +215,7 @@ def jump_to_chart(symbol: str, market: str) -> None:
 
 
 # ==============================================================================
-# 6. 頂部標題與四大可點擊資產總覽板塊
+# 頂部標題與四大可點擊資產總覽板塊
 # ==============================================================================
 usd_twd = cached_usd_twd()
 val_df = cached_portfolio_valuation(portfolio_json_str, usd_twd)
@@ -233,7 +247,6 @@ with head_c2:
 c1, c2, c3, c4 = st.columns(4)
 
 with c1:
-    pnl_cls = "up-tw" if total_pnl_twd >= 0 else "down-tw"
     st.markdown(
         f"""
         <div class="kpi-card">
@@ -306,7 +319,7 @@ with c4:
 st.markdown("---")
 
 # ==============================================================================
-# 7. 主導覽列（支援卡片點擊與一鍵看K線自動跳轉）
+# 主導覽列
 # ==============================================================================
 NAV_ITEMS = ["📊 帳務", "📈 看盤", "🚀 急拉監控", "🔥 成交量Top50", "🪙 加密貨幣"]
 nav_cols = st.columns(len(NAV_ITEMS))
@@ -321,12 +334,11 @@ active_tab = st.session_state["active_tab"]
 
 
 # ==============================================================================
-# 分頁 1：📊 帳務（開檔案自動存檔 + 4大視角圖表 + 庫存管理）
+# 分頁 1：📊 帳務
 # ==============================================================================
 if active_tab == "📊 帳務":
     st.subheader("📊 庫存帳務與資產視覺化")
 
-    # 開檔案即自動儲存區塊
     with st.expander("📂 開啟庫存檔案（選取 .json 備份檔或元大證券 .csv 即自動載入並存檔）", expanded=len(st.session_state["portfolio"]) == 0):
         up_col1, up_col2 = st.columns([2, 1])
         with up_col1:
@@ -358,7 +370,6 @@ if active_tab == "📊 帳務":
             if st.session_state.get("last_save_msg"):
                 st.caption(f"💾 狀態：{st.session_state['last_save_msg']}")
 
-    # 視角切換列
     view_labels = {
         "all": "💰 全部庫存明細與總資產配置",
         "pnl": "📊 損益排行榜與紅漲綠跌報酬率對比",
@@ -455,7 +466,6 @@ if active_tab == "📊 帳務":
                 hide_index=True,
             )
 
-            # 一鍵跳轉看盤
             q_c1, q_c2 = st.columns([3, 1])
             with q_c1:
                 pick_row = st.selectbox(
@@ -471,7 +481,6 @@ if active_tab == "📊 帳務":
                     jump_to_chart(pick_row, mkt_sel)
                     st.rerun()
 
-    # 新增 / 修改 / 刪除持股（每次異動全自動存取）
     st.markdown("#### ✍️ 新增 / 更新 / 刪除庫存（每次異動自動存檔）")
     with st.form("add_edit_holding_form", clear_on_submit=True):
         fc1, fc2, fc3, fc4, fc5 = st.columns([1.2, 1.5, 1, 1.2, 1.2])
@@ -521,7 +530,7 @@ if active_tab == "📊 帳務":
 
 
 # ==============================================================================
-# 分頁 2：📈 看盤（價量參考線・趨勢線・技術分析線選擇器）
+# 分頁 2：📈 看盤
 # ==============================================================================
 elif active_tab == "📈 看盤":
     st.subheader("📈 專業看盤與多維度價量／趨勢線分析")
@@ -571,7 +580,6 @@ elif active_tab == "📈 看盤":
         pv_info = compute_price_volume_levels(df)
         tr_info = compute_trendlines_and_fib(df)
 
-        # 決定副圖數量
         sub_panels = [p for p in ("成交量 + 5均量", "MACD", "KD (9,3,3)", "RSI (14)") if p in ma_sub_lines]
         total_rows = 1 + len(sub_panels)
         row_heights = [0.55] + [round(0.45 / max(1, len(sub_panels)), 2)] * len(sub_panels)
@@ -584,7 +592,6 @@ elif active_tab == "📈 看盤":
             row_heights=row_heights,
         )
 
-        # 主圖：台灣紅漲綠跌 K 線
         fig.add_trace(
             go.Candlestick(
                 x=df.index,
@@ -602,7 +609,6 @@ elif active_tab == "📈 看盤":
             col=1,
         )
 
-        # 均線
         if "MA5/10/20/60" in ma_sub_lines:
             for ma_col, clr in [("MA5", "#facc15"), ("MA10", "#38bdf8"), ("MA20", "#a855f7"), ("MA60", "#fb923c")]:
                 fig.add_trace(go.Scatter(x=df.index, y=df[ma_col], mode="lines", name=ma_col, line=dict(width=1.3, color=clr)), row=1, col=1)
@@ -611,7 +617,6 @@ elif active_tab == "📈 看盤":
             fig.add_trace(go.Scatter(x=df.index, y=df["EMA12"], mode="lines", name="EMA12", line=dict(width=1.3, dash="dot", color="#2dd4bf")), row=1, col=1)
             fig.add_trace(go.Scatter(x=df.index, y=df["EMA26"], mode="lines", name="EMA26", line=dict(width=1.3, dash="dot", color="#f472b6")), row=1, col=1)
 
-        # 價量參考線
         if "VWAP (成交量加權均價)" in pv_lines:
             fig.add_trace(go.Scatter(x=df.index, y=df["VWAP"], mode="lines", name="VWAP", line=dict(width=2, color="#eab308")), row=1, col=1)
 
@@ -625,7 +630,6 @@ elif active_tab == "📈 看盤":
             fig.add_hline(y=pv_info["prev_close"], line_dash="dot", line_color="#94a3b8", annotation_text=f"昨收 {pv_info['prev_close']}", row=1, col=1)
             fig.add_hline(y=pv_info["day_open"], line_dash="dot", line_color="#60a5fa", annotation_text=f"開盤 {pv_info['day_open']}", row=1, col=1)
 
-        # 趨勢線與通道
         if "線性回歸趨勢線 (±1.5σ)" in trend_lines:
             fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_mid"], mode="lines", name="線性回歸中軸", line=dict(width=1.6, color="#38bdf8")), row=1, col=1)
             fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_upper"], mode="lines", name="+1.5σ 通道上緣", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
@@ -643,7 +647,6 @@ elif active_tab == "📈 看盤":
             fig.add_trace(go.Scatter(x=df.index, y=df["BB_UPPER"], mode="lines", name="BB 上軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
             fig.add_trace(go.Scatter(x=df.index, y=df["BB_LOWER"], mode="lines", name="BB 下軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
 
-        # 副圖繪製
         for idx_p, panel_name in enumerate(sub_panels, start=2):
             if panel_name == "成交量 + 5均量":
                 vol_colors = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df["Close"], df["Open"])]
@@ -675,7 +678,7 @@ elif active_tab == "📈 看盤":
 
 
 # ==============================================================================
-# 分頁 3：🚀 急拉監控（台股 / 美股雙分頁 + 15分鐘 5分K 短線急拉斜率掃描）
+# 分頁 3：🚀 急拉監控
 # ==============================================================================
 elif active_tab == "🚀 急拉監控":
     st.subheader("🚀 盤中急拉動能監控（漲幅動能＋日內振幅＋近高點強度）")
@@ -730,7 +733,7 @@ elif active_tab == "🚀 急拉監控":
 
 
 # ==============================================================================
-# 分頁 4：🔥 成交量Top50（台股上市＋上櫃合併 / 美股 NASDAQ+NYSE 合併）
+# 分頁 4：🔥 成交量Top50
 # ==============================================================================
 elif active_tab == "🔥 成交量Top50":
     st.subheader("🔥 當日成交量前 50 大排行榜")
@@ -812,7 +815,7 @@ elif active_tab == "🔥 成交量Top50":
 
 
 # ==============================================================================
-# 分頁 5：🪙 加密貨幣（USD/TWD 雙報價 + 自訂幣種 + 3秒即時跳動更新）
+# 分頁 5：🪙 加密貨幣
 # ==============================================================================
 elif active_tab == "🪙 加密貨幣":
     st.subheader("🪙 加密貨幣即時追蹤（USD / TWD 雙報價）")

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import requests
+
 try:
     import yfinance as yf
 except ImportError:
@@ -313,7 +314,6 @@ def fetch_ohlcv(symbol: str, market: str = "AUTO", interval: str = "1d", period:
     s = symbol.strip().upper()
     m = market.strip().upper()
 
-    # Intraday intervals have shorter max periods in yfinance
     if interval in ("1m", "2m", "5m", "15m", "30m"):
         if period not in ("1d", "5d", "7d", "1mo"):
             period = "5d"
@@ -411,7 +411,6 @@ def fetch_tw_market_all() -> pd.DataFrame:
     """整合證交所(上市)與櫃買中心(上櫃)當日全部股票成交與漲跌資料"""
     records: List[Dict[str, Any]] = []
 
-    # 1. 上市 TWSE
     try:
         r = requests.get(
             "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
@@ -448,7 +447,6 @@ def fetch_tw_market_all() -> pd.DataFrame:
     except Exception:
         pass
 
-    # 2. 上櫃 TPEx
     try:
         r2 = requests.get(
             "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
@@ -485,7 +483,6 @@ def fetch_tw_market_all() -> pd.DataFrame:
     except Exception:
         pass
 
-    # Fallback if both open APIs are unreachable from cloud region
     if not records:
         fallback_tw = [
             ("2330", "台積電", "上市"), ("2317", "鴻海", "上市"), ("2454", "聯發科", "上市"),
@@ -496,34 +493,28 @@ def fetch_tw_market_all() -> pd.DataFrame:
             ("00919", "群益台灣精選高息", "上市"), ("00929", "復華台灣科技優息", "上市"),
             ("8069", "元太", "上櫃"), ("3293", "鈊象", "上櫃"), ("6488", "環球晶", "上櫃"),
         ]
-        tickers = [f"{c}.{'TW' if m == '上市' else 'TWO'}" for c, _, m in fallback_tw]
-        try:
-            data = yf.download(tickers, period="5d", group_by="ticker", progress=False, threads=True)
-            for code, name, mkt_type in fallback_tw:
-                tk = f"{code}.{'TW' if mkt_type == '上市' else 'TWO'}"
-                sub = data[tk] if isinstance(data.columns, pd.MultiIndex) and tk in data else pd.DataFrame()
-                sub = sub.dropna(subset=["Close"]) if not sub.empty else sub
-                if len(sub) >= 1:
-                    c_p = float(sub["Close"].iloc[-1])
-                    p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
-                    o_p = float(sub["Open"].iloc[-1])
-                    h_p = float(sub["High"].iloc[-1])
-                    l_p = float(sub["Low"].iloc[-1])
-                    v_s = float(sub["Volume"].iloc[-1])
-                    records.append({
-                        "代號": code,
-                        "名稱": name,
-                        "市場別": mkt_type,
-                        "成交價": round(c_p, 2),
-                        "開盤": round(o_p, 2),
-                        "最高": round(h_p, 2),
-                        "最低": round(l_p, 2),
-                        "昨收": round(p_c, 2),
-                        "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
-                        "成交量(張)": round(v_s / 1000.0, 0),
-                    })
-        except Exception:
-            pass
+        for code, name, mkt_type in fallback_tw:
+            tk = f"{code}.{'TW' if mkt_type == '上市' else 'TWO'}"
+            sub = _fetch_yahoo_chart_rest(tk, interval="1d", period="5d")
+            if len(sub) >= 1:
+                c_p = float(sub["Close"].iloc[-1])
+                p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
+                o_p = float(sub["Open"].iloc[-1])
+                h_p = float(sub["High"].iloc[-1])
+                l_p = float(sub["Low"].iloc[-1])
+                v_s = float(sub["Volume"].iloc[-1])
+                records.append({
+                    "代號": code,
+                    "名稱": name,
+                    "市場別": mkt_type,
+                    "成交價": round(c_p, 2),
+                    "開盤": round(o_p, 2),
+                    "最高": round(h_p, 2),
+                    "最低": round(l_p, 2),
+                    "昨收": round(p_c, 2),
+                    "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
+                    "成交量(張)": round(v_s / 1000.0, 0),
+                })
 
     return pd.DataFrame(records)
 
@@ -533,7 +524,6 @@ def fetch_us_market_all() -> pd.DataFrame:
     records: List[Dict[str, Any]] = []
     seen = set()
 
-    # 1. Yahoo Finance most_actives + day_gainers screener
     for scr_id in ("most_actives", "day_gainers"):
         try:
             url = f"https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds={scr_id}&count=60"
@@ -569,37 +559,30 @@ def fetch_us_market_all() -> pd.DataFrame:
         except Exception:
             pass
 
-    # 2. Supplement with POPULAR_US_UNIVERSE if needed
     if len(records) < 50:
         missing = [s for s in POPULAR_US_UNIVERSE if s not in seen][:55]
-        if missing:
-            try:
-                data = yf.download(missing, period="5d", group_by="ticker", progress=False, threads=True)
-                for sym in missing:
-                    sub = data[sym] if isinstance(data.columns, pd.MultiIndex) and sym in data else pd.DataFrame()
-                    sub = sub.dropna(subset=["Close"]) if not sub.empty else sub
-                    if len(sub) >= 1:
-                        c_p = float(sub["Close"].iloc[-1])
-                        p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
-                        o_p = float(sub["Open"].iloc[-1])
-                        h_p = float(sub["High"].iloc[-1])
-                        l_p = float(sub["Low"].iloc[-1])
-                        vol = float(sub["Volume"].iloc[-1])
-                        seen.add(sym)
-                        records.append({
-                            "代號": sym,
-                            "名稱": sym,
-                            "交易所": "NASDAQ/NYSE",
-                            "成交價": round(c_p, 2),
-                            "開盤": round(o_p, 2),
-                            "最高": round(h_p, 2),
-                            "最低": round(l_p, 2),
-                            "昨收": round(p_c, 2),
-                            "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
-                            "成交量(百萬股)": round(vol / 1_000_000.0, 2),
-                        })
-            except Exception:
-                pass
+        for sym in missing:
+            sub = _fetch_yahoo_chart_rest(sym, interval="1d", period="5d")
+            if len(sub) >= 1:
+                c_p = float(sub["Close"].iloc[-1])
+                p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
+                o_p = float(sub["Open"].iloc[-1])
+                h_p = float(sub["High"].iloc[-1])
+                l_p = float(sub["Low"].iloc[-1])
+                vol = float(sub["Volume"].iloc[-1])
+                seen.add(sym)
+                records.append({
+                    "代號": sym,
+                    "名稱": sym,
+                    "交易所": "NASDAQ/NYSE",
+                    "成交價": round(c_p, 2),
+                    "開盤": round(o_p, 2),
+                    "最高": round(h_p, 2),
+                    "最低": round(l_p, 2),
+                    "昨收": round(p_c, 2),
+                    "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
+                    "成交量(百萬股)": round(vol / 1_000_000.0, 2),
+                })
 
     return pd.DataFrame(records)
 
@@ -670,11 +653,8 @@ def compute_surge_ranking(df_market: pd.DataFrame, top_n: int = 30) -> pd.DataFr
     low_p = df["最低"]
     close_p = df["成交價"]
 
-    # 1. 漲幅動能
     gain_pct = df["漲跌幅(%)"].clip(lower=-10, upper=20)
-    # 2. 日內振幅爆發 (%)
     amp_pct = ((high_p - low_p) / prev_c * 100.0).clip(lower=0, upper=25)
-    # 3. 收盤近當日最高點強度 (0 ~ 1)
     hl_span = (high_p - low_p).replace(0, np.nan)
     close_pos = ((close_p - low_p) / hl_span).fillna(0.5).clip(0, 1)
 
@@ -727,28 +707,23 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     low = out["Low"]
     vol = out["Volume"]
 
-    # Moving Averages
     for w in (5, 10, 20, 60):
         out[f"MA{w}"] = close.rolling(w).mean()
     out["EMA12"] = close.ewm(span=12, adjust=False).mean()
     out["EMA26"] = close.ewm(span=26, adjust=False).mean()
 
-    # Bollinger Bands (20, 2)
     bb_mid = close.rolling(20).mean()
     bb_std = close.rolling(20).std()
     out["BB_MID"] = bb_mid
     out["BB_UPPER"] = bb_mid + 2.0 * bb_std
     out["BB_LOWER"] = bb_mid - 2.0 * bb_std
 
-    # Volume MA5
     out["VOL_MA5"] = vol.rolling(5).mean()
 
-    # MACD (12, 26, 9)
     out["MACD"] = out["EMA12"] - out["EMA26"]
     out["MACD_SIGNAL"] = out["MACD"].ewm(span=9, adjust=False).mean()
     out["MACD_HIST"] = out["MACD"] - out["MACD_SIGNAL"]
 
-    # KD (9, 3, 3)
     low_9 = low.rolling(9).min()
     high_9 = high.rolling(9).max()
     rsv = ((close - low_9) / (high_9 - low_9).replace(0, np.nan) * 100.0).fillna(50.0)
@@ -763,14 +738,12 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["K"] = k_vals
     out["D"] = d_vals
 
-    # RSI (14)
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, np.nan)
     out["RSI14"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
-    # Cumulative VWAP
     typical_price = (high + low + close) / 3.0
     cum_vol = vol.cumsum().replace(0, np.nan)
     out["VWAP"] = (typical_price * vol).cumsum() / cum_vol
@@ -784,7 +757,6 @@ def compute_price_volume_levels(df: pd.DataFrame, bins: int = 30) -> Dict[str, A
     low = df["Low"]
     vol = df["Volume"]
 
-    # POC (Volume Profile Point of Control)
     p_min, p_max = float(low.min()), float(high.max())
     if p_max > p_min:
         edges = np.linspace(p_min, p_max, bins + 1)
@@ -798,7 +770,6 @@ def compute_price_volume_levels(df: pd.DataFrame, bins: int = 30) -> Dict[str, A
     else:
         poc_price = float(close.iloc[-1])
 
-    # Max single-bar volume spike reference
     max_vol_idx = vol.idxmax()
     max_vol_row = df.loc[max_vol_idx]
 
@@ -821,14 +792,12 @@ def compute_trendlines_and_fib(df: pd.DataFrame) -> Dict[str, Any]:
     x = np.arange(n, dtype=float)
     y = df["Close"].values.astype(float)
 
-    # Linear Regression ± 1.5 sigma
     slope, intercept = np.polyfit(x, y, 1)
     reg_line = slope * x + intercept
     resid_std = float(np.std(y - reg_line))
     reg_upper = reg_line + 1.5 * resid_std
     reg_lower = reg_line - 1.5 * resid_std
 
-    # Auto Swing High Resistance & Swing Low Support lines
     half = max(3, n // 2)
     h1_idx = int(np.argmax(df["High"].values[:half]))
     h2_idx = half + int(np.argmax(df["High"].values[half:]))
@@ -846,7 +815,6 @@ def compute_trendlines_and_fib(df: pd.DataFrame) -> Dict[str, Any]:
     else:
         sup_line = np.full(n, float(df["Low"].min()))
 
-    # Fibonacci Retracement (0.236, 0.382, 0.5, 0.618, 0.786)
     swing_high = float(df["High"].max())
     swing_low = float(df["Low"].min())
     diff = swing_high - swing_low
