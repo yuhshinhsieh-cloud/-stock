@@ -1,1163 +1,844 @@
-import hmac
+"""
+app.py
+台美股＋加密貨幣智能看盤與庫存管理系統 (Streamlit Cloud Ready)
+"""
+
+from __future__ import annotations
+
+import hashlib
 import json
-import threading
 import time
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, List
 
 import pandas as pd
+import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 import streamlit.components.v1 as components
-from google import genai
-from google.genai import types
 
-from core_engine import UnifiedMobileAgentService, detect_market, get_secret
+from core_engine import (
+    DEFAULT_CRYPTO_SYMBOLS,
+    LEDGER_FILE,
+    compute_indicators,
+    compute_price_volume_levels,
+    compute_surge_ranking,
+    compute_trendlines_and_fib,
+    fetch_crypto_quotes,
+    fetch_ohlcv,
+    fetch_quote_batch,
+    fetch_tw_market_all,
+    fetch_us_market_all,
+    get_usd_twd_rate,
+    load_ledger,
+    parse_uploaded_portfolio_file,
+    save_ledger,
+    scan_15m_5m_slope,
+)
 
 st.set_page_config(
-    page_title="元大 AI 投資先生",
-    page_icon="🏦",
-    layout="centered",
+    page_title="台美股＋加密貨幣智能戰情室",
+    page_icon="📈",
+    layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-# =========================================================
-# 注入手機原生 App 級 PWA 設定與「元大投資先生」單手深色介面 CSS
-# =========================================================
-MOBILE_APP_CSS = """
-<style>
-    [data-testid="collapsedControl"], section[data-testid="stSidebar"] {
-        display: none !important;
-    }
-    header[data-testid="stHeader"] {
-        background: transparent !important;
-        height: 0px !important;
-    }
-    footer {
-        display: none !important;
-    }
-
-    .stApp {
-        background-color: #0A0E17;
-        color: #F1F5F9;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
-    }
-    .block-container {
-        padding-top: 0.65rem !important;
-        padding-bottom: 3.5rem !important;
-        padding-left: 0.75rem !important;
-        padding-right: 0.75rem !important;
-        max-width: 540px !important;
-    }
-
-    /* 元大 App 頂部品牌狀態列 */
-    .yt-app-header {
-        background: linear-gradient(135deg, #002B5B 0%, #004B9B 60%, #0A2240 100%);
-        border: 1px solid #1E5AA8;
-        border-bottom: 2px solid #D4AF37;
-        border-radius: 14px;
-        padding: 12px 14px;
-        margin-bottom: 12px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        box-shadow: 0 6px 18px rgba(0, 35, 80, 0.5);
-    }
-    .yt-badge {
-        background: #D4AF37;
-        color: #0A0E17;
-        font-weight: 900;
-        font-size: 11px;
-        padding: 2px 7px;
-        border-radius: 5px;
-        letter-spacing: 0.5px;
-    }
-    .yt-app-title {
-        font-size: 16px;
-        font-weight: 800;
-        color: #FFFFFF;
-        margin-left: 6px;
-    }
-    .yt-fx-pill {
-        background: rgba(10, 14, 23, 0.55);
-        border: 1px solid #D4AF37;
-        color: #FFD54F;
-        font-size: 11px;
-        font-weight: 700;
-        padding: 3px 9px;
-        border-radius: 20px;
-    }
-
-    /* 即時看盤脈衝呼吸燈 */
-    @keyframes pulseDot {
-        0% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.35; transform: scale(1.25); }
-        100% { opacity: 1; transform: scale(1); }
-    }
-    .live-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        background: rgba(0, 200, 83, 0.16);
-        border: 1px solid #00C853;
-        color: #69F0AE;
-        font-size: 11px;
-        font-weight: 800;
-        padding: 2px 8px;
-        border-radius: 999px;
-    }
-    .live-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background-color: #00E676;
-        display: inline-block;
-        animation: pulseDot 1.2s infinite;
-    }
-
-    /* 手機 2x2 資產指標卡片 */
-    .kpi-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 8px;
-        margin-bottom: 12px;
-    }
-    .kpi-box {
-        background: linear-gradient(180deg, #141B29 0%, #0F1520 100%);
-        border: 1px solid #232E42;
-        border-radius: 12px;
-        padding: 10px 12px;
-    }
-    .kpi-label {
-        font-size: 11px;
-        color: #94A3B8;
-        margin-bottom: 3px;
-    }
-    .kpi-val {
-        font-size: 18px;
-        font-weight: 800;
-        color: #F8FAFC;
-        font-variant-numeric: tabular-nums;
-    }
-    .kpi-sub {
-        font-size: 11px;
-        margin-top: 2px;
-        font-variant-numeric: tabular-nums;
-    }
-
-    /* 手機專屬持股與行情卡片 */
-    .holding-card {
-        background: #131926;
-        border: 1px solid #243044;
-        border-left: 4px solid #1976D2;
-        border-radius: 12px;
-        padding: 12px 14px;
-        margin-bottom: 9px;
-    }
-    .hc-top {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 6px;
-        gap: 6px;
-    }
-    .hc-sym {
-        font-size: 16px;
-        font-weight: 800;
-        color: #FFFFFF;
-    }
-    .hc-tag {
-        font-size: 11px;
-        padding: 2px 7px;
-        border-radius: 6px;
-        background: rgba(25, 118, 210, 0.22);
-        color: #90CAF9;
-        margin-left: 5px;
-    }
-    .hc-pnl {
-        font-size: 14px;
-        font-weight: 800;
-        font-variant-numeric: tabular-nums;
-        text-align: right;
-    }
-    .hc-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr 1fr;
-        gap: 6px;
-        font-size: 12px;
-        color: #94A3B8;
-        border-top: 1px solid #1E283A;
-        padding-top: 7px;
-    }
-    .hc-grid-4 {
-        display: grid;
-        grid-template-columns: 1fr 1fr 1fr 1fr;
-        gap: 6px;
-        font-size: 11px;
-        color: #94A3B8;
-        border-top: 1px solid #1E283A;
-        padding-top: 7px;
-        margin-top: 6px;
-    }
-    .hc-num {
-        color: #E2E8F0;
-        font-weight: 700;
-        font-size: 13px;
-        display: block;
-        margin-top: 1px;
-        font-variant-numeric: tabular-nums;
-    }
-
-    /* 台股紅漲綠跌專屬色 */
-    .tw-up { color: #FF4D4F !important; }
-    .tw-down { color: #00C853 !important; }
-    .tw-flat { color: #94A3B8 !important; }
-
-    /* 手機分頁導覽列 */
-    .stTabs [data-baseweb="tab-list"] {
-        background-color: #121824;
-        padding: 4px;
-        border-radius: 12px;
-        border: 1px solid #232E42;
-        gap: 2px;
-        justify-content: space-between;
-    }
-    .stTabs [data-baseweb="tab"] {
-        height: 40px;
-        border-radius: 9px;
-        color: #94A3B8;
-        font-weight: 700;
-        font-size: 13px;
-        padding: 0 8px;
-        flex: 1;
-    }
-    .stTabs [aria-selected="true"] {
-        background: linear-gradient(180deg, #0055AA 0%, #003B7A 100%) !important;
-        color: #FFFFFF !important;
-        border: 1px solid #3B82F6 !important;
-    }
-
-    /* 手機大按鈕與輸入框觸控優化 */
-    .stButton > button {
-        min-height: 44px;
-        font-size: 14px;
-        font-weight: 700;
-        border-radius: 11px;
-    }
-    .stButton > button[kind="primary"] {
-        background: linear-gradient(180deg, #005BB5 0%, #004080 100%);
-        border: 1px solid #42A5F5;
-        color: #FFFFFF;
-    }
-    .stTextInput input, .stNumberInput input, .stSelectbox div[data-baseweb="select"] {
-        min-height: 44px;
-        font-size: 16px !important;
-        background-color: #131926 !important;
-        border-color: #283449 !important;
-        border-radius: 10px !important;
-    }
-</style>
-"""
-st.markdown(MOBILE_APP_CSS, unsafe_allow_html=True)
-
-# 注入 Apple iOS / Android 加入主畫面全螢幕 App 設定（PWA Meta Tags）
-components.html(
+# ==============================================================================
+# 樣式與台灣紅漲綠跌視覺規範
+# ==============================================================================
+st.markdown(
     """
+    <style>
+    .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
+    div[data-testid="stButton"] > button {
+        border-radius: 10px;
+        font-weight: 600;
+        transition: all 0.15s ease-in-out;
+    }
+    .kpi-card {
+        background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+        border: 1px solid #334155;
+        border-radius: 12px;
+        padding: 14px 16px;
+        color: #f8fafc;
+        margin-bottom: 6px;
+    }
+    .kpi-title { font-size: 0.88rem; color: #94a3b8; margin-bottom: 4px; }
+    .kpi-value { font-size: 1.55rem; font-weight: 700; letter-spacing: 0.3px; }
+    .kpi-sub { font-size: 0.82rem; margin-top: 4px; }
+    .up-tw { color: #ef4444; font-weight: 700; }
+    .down-tw { color: #22c55e; font-weight: 700; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ==============================================================================
+# Session State 初始化與瀏覽器 localStorage 本機保險箱雙向同步
+# ==============================================================================
+def _get_github_token() -> str:
+    try:
+        return st.secrets.get("GITHUB_TOKEN", "")
+    except Exception:
+        return ""
+
+
+def _get_github_repo() -> str:
+    try:
+        return st.secrets.get("GITHUB_REPO", "yuhshinhsieh-cloud/-stock")
+    except Exception:
+        return "yuhshinhsieh-cloud/-stock"
+
+
+def _persist_portfolio(records: List[Dict[str, Any]]) -> str:
+    st.session_state["portfolio"] = records
+    ok, msg = save_ledger(
+        records,
+        filepath=LEDGER_FILE,
+        github_token=_get_github_token(),
+        github_repo=_get_github_repo(),
+    )
+    st.session_state["last_save_msg"] = msg
+    return msg
+
+
+if "portfolio" not in st.session_state:
+    st.session_state["portfolio"] = load_ledger(LEDGER_FILE)
+
+if "active_tab" not in st.session_state:
+    st.session_state["active_tab"] = "📊 帳務"
+
+if "ledger_view_mode" not in st.session_state:
+    st.session_state["ledger_view_mode"] = "all"  # all | pnl | tw | usd
+
+if "chart_symbol" not in st.session_state:
+    st.session_state["chart_symbol"] = "2330"
+
+if "chart_market" not in st.session_state:
+    st.session_state["chart_market"] = "TW"
+
+if "custom_cryptos" not in st.session_state:
+    st.session_state["custom_cryptos"] = list(DEFAULT_CRYPTO_SYMBOLS)
+
+if "last_uploaded_hash" not in st.session_state:
+    st.session_state["last_uploaded_hash"] = ""
+
+# 瀏覽器 localStorage 雙向同步保險箱
+portfolio_json_str = json.dumps(st.session_state["portfolio"], ensure_ascii=False)
+components.html(
+    f"""
     <script>
-    (function() {
-        const doc = window.parent.document;
-        const head = doc.head;
-        const metas = [
-            {name: "apple-mobile-web-app-capable", content: "yes"},
-            {name: "apple-mobile-web-app-status-bar-style", content: "black-translucent"},
-            {name: "apple-mobile-web-app-title", content: "元大AI投資"},
-            {name: "mobile-web-app-capable", content: "yes"},
-            {name: "theme-color", content: "#002B5B"}
-        ];
-        metas.forEach(m => {
-            if (!head.querySelector(`meta[name="${m.name}"]`)) {
-                const tag = doc.createElement("meta");
-                tag.name = m.name;
-                tag.content = m.content;
-                head.appendChild(tag);
-            }
-        });
-    })();
+    (function() {{
+        const KEY = "yuanta_portfolio_vault_v1";
+        const serverData = {portfolio_json_str};
+        try {{
+            if (Array.isArray(serverData) && serverData.length > 0) {{
+                localStorage.setItem(KEY, JSON.stringify(serverData));
+            }} else {{
+                const cached = localStorage.getItem(KEY);
+                if (cached) {{
+                    const parsed = JSON.parse(cached);
+                    if (Array.isArray(parsed) && parsed.length > 0) {{
+                        const url = new URL(window.parent.location.href);
+                        if (!url.searchParams.get("vault_restored")) {{
+                            url.searchParams.set("vault_data", encodeURIComponent(cached));
+                            url.searchParams.set("vault_restored", "1");
+                            window.parent.history.replaceState(null, "", url.toString());
+                        }}
+                    }}
+                }}
+            }}
+        }} catch (e) {{ console.warn("Vault sync skipped:", e); }}
+    }})();
     </script>
     """,
     height=0,
 )
 
-
-# =========================================================
-# 融合背景排程引擎
-# =========================================================
-@st.cache_resource
-def start_integrated_scheduler():
-    state = {"started_at": datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M"), "last_sent": {}}
-
-    def loop():
-        tw_tz = ZoneInfo("Asia/Taipei")
-        us_tz = ZoneInfo("America/New_York")
-        svc = UnifiedMobileAgentService()
-
-        while True:
-            try:
-                now_tw = datetime.now(tw_tz)
-                now_us = datetime.now(us_tz)
-
-                tw_day = now_tw.strftime("%Y-%m-%d")
-                if now_tw.weekday() < 5 and now_tw.hour == 8 and now_tw.minute == 15:
-                    if state["last_sent"].get("TW") != tw_day:
-                        ok, _ = svc.send_line_brief("TW")
-                        if ok:
-                            state["last_sent"]["TW"] = tw_day
-
-                us_day = now_us.strftime("%Y-%m-%d")
-                if now_us.weekday() < 5 and now_us.hour == 8 and now_us.minute == 45:
-                    if state["last_sent"].get("US") != us_day:
-                        ok, _ = svc.send_line_brief("US")
-                        if ok:
-                            state["last_sent"]["US"] = us_day
-            except Exception:
-                pass
-            time.sleep(25)
-
-    t = threading.Thread(target=loop, daemon=True)
-    t.start()
-    return state
+# 若剛從休眠重啟且 URL 帶回 localStorage 保險箱資料，自動還原
+q_params = st.query_params
+if not st.session_state["portfolio"] and "vault_data" in q_params:
+    try:
+        restored = json.loads(q_params["vault_data"])
+        if isinstance(restored, list) and len(restored) > 0:
+            _persist_portfolio(restored)
+            st.toast("🔐 已自動從瀏覽器本機保險箱還原您的全部庫存！", icon="✅")
+    except Exception:
+        pass
 
 
-scheduler_state = start_integrated_scheduler()
+# ==============================================================================
+# 5. 快取行情查詢輔助函數
+# ==============================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_usd_twd() -> float:
+    return get_usd_twd_rate()
 
 
-# =========================================================
-# 手機 App 安全 PIN 碼解鎖畫面
-# =========================================================
-def check_mobile_pin() -> bool:
-    expected_pin = get_secret("MOBILE_ACCESS_PIN", "888888")
-    if not expected_pin:
-        return True
-    if st.session_state.get("authenticated", False):
-        return True
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_portfolio_valuation(portfolio_key: str, usd_twd: float) -> pd.DataFrame:
+    records = json.loads(portfolio_key)
+    if not records:
+        return pd.DataFrame()
+    return fetch_quote_batch(records, usd_twd)
 
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_tw_market() -> pd.DataFrame:
+    return fetch_tw_market_all()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_us_market() -> pd.DataFrame:
+    return fetch_us_market_all()
+
+
+def jump_to_chart(symbol: str, market: str) -> None:
+    st.session_state["chart_symbol"] = symbol.strip().upper()
+    st.session_state["chart_market"] = market.strip().upper()
+    st.session_state["active_tab"] = "📈 看盤"
+
+
+# ==============================================================================
+# 6. 頂部標題與四大可點擊資產總覽板塊
+# ==============================================================================
+usd_twd = cached_usd_twd()
+val_df = cached_portfolio_valuation(portfolio_json_str, usd_twd)
+
+if not val_df.empty:
+    total_twd = float(val_df["台幣市值(TWD)"].sum())
+    total_pnl_twd = float(val_df["台幣損益(TWD)"].sum())
+    total_cost_twd = total_twd - total_pnl_twd
+    total_pnl_pct = (total_pnl_twd / total_cost_twd * 100.0) if total_cost_twd > 0 else 0.0
+
+    tw_df = val_df[val_df["市場"] == "TW"]
+    tw_total_twd = float(tw_df["台幣市值(TWD)"].sum()) if not tw_df.empty else 0.0
+    tw_pnl_twd = float(tw_df["台幣損益(TWD)"].sum()) if not tw_df.empty else 0.0
+
+    usd_df = val_df[val_df["市場"].isin(["US", "CRYPTO"])]
+    usd_total_orig = float(usd_df["原幣市值"].sum()) if not usd_df.empty else 0.0
+    usd_pnl_orig = float(usd_df["原幣損益"].sum()) if not usd_df.empty else 0.0
+else:
+    total_twd = total_pnl_twd = total_pnl_pct = 0.0
+    tw_total_twd = tw_pnl_twd = 0.0
+    usd_total_orig = usd_pnl_orig = 0.0
+
+head_c1, head_c2 = st.columns([3, 1])
+with head_c1:
+    st.markdown("### 📈 台美股＋加密貨幣智能戰情室")
+with head_c2:
+    st.caption(f"💱 即時匯率 USD/TWD：**{usd_twd:.2f}** ｜ 庫存檔數：**{len(st.session_state['portfolio'])}**")
+
+c1, c2, c3, c4 = st.columns(4)
+
+with c1:
+    pnl_cls = "up-tw" if total_pnl_twd >= 0 else "down-tw"
     st.markdown(
-        """
-        <div class="yt-app-header">
-            <div>
-                <span class="yt-badge">YUANTA AI</span>
-                <span class="yt-app-title">元大 AI 投資先生</span>
-            </div>
-            <span class="yt-fx-pill">🔐 安全鎖定</span>
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-title">💰 總資產市值 (TWD)</div>
+            <div class="kpi-value">NT$ {total_twd:,.0f}</div>
+            <div class="kpi-sub">含台股＋海外美元/加密資產折算</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    if st.button("查看全部庫存與配置圖 ➔", key="btn_kpi_all", use_container_width=True):
+        st.session_state["active_tab"] = "📊 帳務"
+        st.session_state["ledger_view_mode"] = "all"
+        st.rerun()
 
-    lock_until = st.session_state.get("pin_lock_until", 0.0)
-    now = time.time()
-    if now < lock_until:
-        st.error(f"🛑 密碼連續錯誤過多，請於 {int(lock_until - now)} 秒後再試。")
-        return False
-
-    st.caption("請輸入手機 App 存取 PIN 碼（預設為 `888888`）：")
-    with st.form("mobile_pin_form"):
-        entered_pin = st.text_input("PIN 碼", type="password", placeholder="請輸入密碼", label_visibility="collapsed")
-        submitted = st.form_submit_button("🔓 解鎖進入交易終端", type="primary", use_container_width=True)
-
-    if submitted:
-        if hmac.compare_digest(entered_pin.strip(), expected_pin):
-            st.session_state.authenticated = True
-            st.session_state.pin_fail_count = 0
-            st.rerun()
-        else:
-            fails = st.session_state.get("pin_fail_count", 0) + 1
-            st.session_state.pin_fail_count = fails
-            if fails >= 5:
-                st.session_state.pin_lock_until = time.time() + 300
-                st.session_state.pin_fail_count = 0
-                st.error("🛑 連續錯誤 5 次，已鎖定 5 分鐘。")
-            else:
-                st.error(f"❌ PIN 碼錯誤（剩餘 {5 - fails} 次機會）。")
-    return False
-
-
-if not check_mobile_pin():
-    st.stop()
-
-
-# =========================================================
-# 初始化服務（自動偵測並升級舊版 session_state 物件，杜絕 AttributeError）
-# =========================================================
-AGENT_PROMPT = """
-你是「元大 AI 投資先生」手機一體式 App 的專屬投資顧問，同時支援「元大台股（上市/上櫃/主動式ETF如 00403A，單位：張，TWD）」、「元大複委託美股（單位：股，USD）」與「比特幣/加密貨幣（BTC、ETH 等）」。
-1. 詢問庫存、持股健檢或買賣價位時，先呼叫 `get_portfolio_summary`、`get_stock_quote` 與 `get_technical_analysis` 取得真實數據（含均線、KD、MACD、布林通道、本益比、殖利率與支撐壓力）。
-2. 規劃下單時，呼叫 `prepare_order_ticket` 通過風控檢查並產出「元大投資先生下單指令卡」。
-3. 使用者回報在投資先生 App 成交後，主動呼叫 `record_trade` 更新帳本。
-4. 回覆請條理分明、簡潔分點，適合手機單手閱讀，並附上投資風險提醒。
-"""
-
-need_reinit = (
-    "agent_service" not in st.session_state
-    or not hasattr(st.session_state.agent_service, "get_intraday_or_daily_chart_data")
-    or not hasattr(st.session_state.agent_service.portfolio, "upsert_holding_direct")
-)
-if need_reinit:
-    st.session_state.agent_service = UnifiedMobileAgentService()
-
-service: UnifiedMobileAgentService = st.session_state.agent_service
-
-
-def run_gemini_advisor(api_key: str, svc: UnifiedMobileAgentService, history: list[dict], user_prompt: str) -> str:
-    def get_portfolio_summary() -> dict:
-        """查詢使用者目前所有台美股庫存（已自動遮罩真實總資產金額，保留持股名稱、比重、成本均價與報酬率）。"""
-        return svc.get_masked_inventory_for_ai()
-
-    def get_stock_quote(symbol: str) -> dict:
-        """查詢單一股票或加密貨幣即時報價、中文名稱、日內開高低、成交量與基本面估值。"""
-        return svc.get_quote(symbol)
-
-    def get_technical_analysis(symbol: str) -> dict:
-        """查詢標的完整技術指標（5/10/20/60MA、RSI、KD、MACD、布林通道、量比與關鍵支撐壓力位）。"""
-        return svc.get_technical_indicators(symbol)
-
-    def prepare_order_ticket(symbol: str, action: str, price: float, quantity: float) -> dict:
-        """執行風控檢查並產生元大投資先生下單指令規格卡。action 填 Buy 或 Sell。"""
-        return svc.prepare_yuanta_order_ticket(symbol, action, float(price), float(quantity))
-
-    def record_trade(symbol: str, action: str, price: float, quantity: float, fee: float = 0.0) -> dict:
-        """登錄成交紀錄並更新本地庫存帳本。action 填 Buy 或 Sell。"""
-        return svc.record_trade_execution(symbol, action, float(price), float(quantity), float(fee))
-
-    client = genai.Client(api_key=api_key)
-    config = types.GenerateContentConfig(
-        system_instruction=AGENT_PROMPT,
-        tools=[
-            get_portfolio_summary,
-            get_stock_quote,
-            get_technical_analysis,
-            prepare_order_ticket,
-            record_trade,
-        ],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(maximum_remote_calls=6),
-        temperature=0.2,
-    )
-
-    contents: list[types.Content] = []
-    for m in history[-8:]:
-        role = "user" if m.get("role") == "user" else "model"
-        txt = str(m.get("content", "")).strip()
-        if txt:
-            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
-    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_prompt)]))
-
-    candidate_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
-    last_err = None
-
-    for model_name in candidate_models:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
-            if resp and resp.text:
-                return resp.text
-        except Exception as e:
-            last_err = e
-            err_str = str(e).upper()
-            if "API_KEY_INVALID" in err_str or "PERMISSION_DENIED" in err_str or "403" in err_str:
-                break
-            continue
-
-    err_msg = str(last_err) if last_err else "未知連線錯誤"
-    if "API_KEY_INVALID" in err_msg.upper() or ("400" in err_msg and "API KEY" in err_msg.upper()):
-        return "⚠️ **Gemini API Key 無效或格式有誤**：請檢查 Streamlit Cloud 的 `Settings → Secrets` 中 `GEMINI_API_KEY` 是否正確貼上。"
-    if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg.upper():
-        return "⏳ **目前免費版 AI 呼叫次數已達每分鐘上限（429）**：請稍候約 30～60 秒後再試一次。"
-    return f"⚠️ **AI 顧問暫時無法連線**：`{err_msg}`"
-
-
-if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {"role": "assistant", "content": "您好！我是元大 AI 投資顧問。點上方「一鍵健檢全部庫存」或直接輸入代號（如 `2330`、`00403A`、`BTC`、`NVDA`）即可開始深度分析。"}
-    ]
-
-
-# =========================================================
-# 繪圖函式：即時交易終端級 K 線圖（支援 1分K 閃電跳動、現價水平線、均線與布林通道）
-# =========================================================
-def render_mobile_kline(chart_data: dict, interval: str = "1m"):
-    analysis = chart_data["analysis"]
-    df = chart_data["ohlcv_df"]
-
-    if interval == "1d":
-        dates = df.index.strftime("%Y-%m-%d").tolist()
-    else:
-        if df.index[0].date() == df.index[-1].date():
-            dates = df.index.strftime("%H:%M").tolist()
-        else:
-            dates = df.index.strftime("%m-%d %H:%M").tolist()
-
-    vol_colors = ["#FF4D4F" if c >= o else "#00C853" for c, o in zip(df["Close"], df["Open"])]
-    latest_close = float(analysis["latest_close"])
-    bar_chg = float(analysis.get("bar_change", 0.0))
-    live_line_color = "#FF4D4F" if bar_chg >= 0 else "#00C853"
-
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.04,
-        row_heights=[0.75, 0.25],
-    )
-
-    fig.add_trace(
-        go.Candlestick(
-            x=dates,
-            open=df["Open"],
-            high=df["High"],
-            low=df["Low"],
-            close=df["Close"],
-            name=f"{interval} K線",
-            increasing_line_color="#FF4D4F",
-            increasing_fillcolor="#FF4D4F",
-            decreasing_line_color="#00C853",
-            decreasing_fillcolor="#00C853",
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(x=dates, y=df["MA5"], mode="lines", name="5MA", line=dict(color="#E2E8F0", width=1.1)),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(x=dates, y=df["MA20"], mode="lines", name="20MA", line=dict(color="#FBBF24", width=1.6)),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(x=dates, y=df["MA60"], mode="lines", name="60MA", line=dict(color="#38BDF8", width=1.6)),
-        row=1,
-        col=1,
-    )
-    if "BB_UPPER" in df.columns and "BB_LOWER" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=dates, y=df["BB_UPPER"], mode="lines", name="布林上軌",
-                line=dict(color="rgba(168, 85, 247, 0.6)", width=1.0, dash="dot"),
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=dates, y=df["BB_LOWER"], mode="lines", name="布林下軌",
-                line=dict(color="rgba(168, 85, 247, 0.6)", width=1.0, dash="dot"),
-            ),
-            row=1,
-            col=1,
-        )
-
-    fig.add_trace(
-        go.Bar(x=dates, y=df["Volume"], name="量", marker_color=vol_colors, opacity=0.85),
-        row=2,
-        col=1,
-    )
-
-    fig.add_hline(
-        y=latest_close,
-        line_dash="dot",
-        line_color=live_line_color,
-        line_width=1.4,
-        annotation_text=f"現價 {latest_close:,.2f}",
-        annotation_position="right",
-        annotation_bgcolor=live_line_color,
-        annotation_font=dict(color="#FFFFFF", size=10, family="Arial Black"),
-        row=1,
-        col=1,
-    )
-
-    for sup in analysis.get("support_levels_nearest_first", [])[:2]:
-        fig.add_hline(
-            y=sup["參考價位"],
-            line_dash="dash",
-            line_color="#00E676",
-            line_width=1.0,
-            annotation_text=f"支撐 {sup['參考價位']}",
-            annotation_position="bottom left",
-            annotation_font=dict(color="#00E676", size=10),
-            row=1,
-            col=1,
-        )
-
-    for res in analysis.get("resistance_levels_nearest_first", [])[:2]:
-        fig.add_hline(
-            y=res["參考價位"],
-            line_dash="dash",
-            line_color="#FF5252",
-            line_width=1.0,
-            annotation_text=f"壓力 {res['參考價位']}",
-            annotation_position="top left",
-            annotation_font=dict(color="#FF5252", size=10),
-            row=1,
-            col=1,
-        )
-
-    total_bars = len(dates)
-    visible_bars = 65 if interval in ("1m", "5m") else 55
-    start_idx = max(0, total_bars - visible_bars)
-
-    fig.update_layout(
-        paper_bgcolor="#111622",
-        plot_bgcolor="#111622",
-        font=dict(color="#CBD5E1"),
-        height=430,
-        margin=dict(l=4, r=4, t=34, b=6),
-        xaxis_rangeslider_visible=False,
-        dragmode="pan",
-        hovermode="x unified",
-        uirevision=f"{analysis['symbol']}_{interval}",
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=10)),
-    )
-    fig.update_xaxes(type="category", nticks=5, range=[start_idx - 0.5, total_bars + 1.5], gridcolor="#1E2636")
-    fig.update_yaxes(side="right", gridcolor="#1E2636", row=1, col=1)
-    fig.update_yaxes(side="right", showgrid=False, row=2, col=1)
-
-    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displayModeBar": False})
-
-
-def render_kline_panel(target_symbol: str, interval: str, is_live_mode: bool):
-    """獨立渲染即時 K 線面板（含防呆降級與異常隔離，絕不影響其他分頁）"""
-    try:
-        if hasattr(service, "get_intraday_or_daily_chart_data"):
-            chart_res = service.get_intraday_or_daily_chart_data(target_symbol, interval=interval)
-        else:
-            chart_res = service.get_chart_data(target_symbol)
-
-        if chart_res.get("status") != "success":
-            st.warning(chart_res.get("message", "查無K線資料，請嘗試切換至「📅 日K」。"))
-            return
-
-        ta = chart_res["analysis"]
-        ind = ta["indicators"]
-        fund = ta.get("fundamentals", {})
-        chg = ta["day_change"]
-        chg_p = ta["day_change_pct"]
-        bar_chg = ta.get("bar_change", 0.0)
-        bar_chg_p = ta.get("bar_change_pct", 0.0)
-
-        c_cls = "tw-up" if chg > 0 else ("tw-down" if chg < 0 else "tw-flat")
-        b_cls = "tw-up" if bar_chg > 0 else ("tw-down" if bar_chg < 0 else "tw-flat")
-        arr = "▲" if chg > 0 else ("▼" if chg < 0 else "－")
-        stock_title = f"{ta['symbol']} {ta.get('name', '')}" if ta.get("name") and ta.get("name") != ta["symbol"] else ta["symbol"]
-        now_clock = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%H:%M:%S")
-        live_badge_html = (
-            '<span class="live-pill"><span class="live-dot"></span>LIVE 跳動中</span>'
-            if is_live_mode
-            else '<span class="hc-tag">⏸ 已暫停自動刷新</span>'
-        )
-
-        st.markdown(
-            f"""
-            <div class="holding-card" style="border-left-color:#D4AF37;">
-                <div class="hc-top">
-                    <div>
-                        <span class="hc-sym">{stock_title}</span>
-                        <span class="hc-tag">{ta.get('exchange', ta['currency'])}</span>
-                    </div>
-                    <div>{live_badge_html}</div>
-                </div>
-                <div class="hc-top" style="margin-top:4px;">
-                    <div class="hc-pnl {c_cls}" style="font-size:21px; text-align:left;">
-                        {ta['latest_close']:,.2f} <span style="font-size:13px;">({arr}{chg:+.2f} / {chg_p:+.2f}%)</span>
-                    </div>
-                    <div style="text-align:right; font-size:11px; color:#94A3B8;">
-                        單根K棒 <span class="{b_cls}" style="font-weight:700;">{bar_chg:+.2f} ({bar_chg_p:+.2f}%)</span><br/>
-                        更新 {now_clock}
-                    </div>
-                </div>
-                <div style="font-size:12px; color:#93C5FD;">趨勢結構：{ta['trend_structure']}（K棒時間：{ta.get('last_bar_time', '')}）</div>
-                <div class="hc-grid-4">
-                    <div>本根開盤<span class="hc-num">{ta.get('open', '-')}</span></div>
-                    <div>最高 / 最低<span class="hc-num">{ta.get('high', '-')} / {ta.get('low', '-')}</span></div>
-                    <div>成交量<span class="hc-num">{ta.get('volume_lots', '-')} {ta.get('volume_unit', '')}</span></div>
-                    <div>量比 (5期)<span class="hc-num">{ta.get('vol_ratio', 1.0)}x ({ta.get('vol_interpretation', '')})</span></div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        render_mobile_kline(chart_res, interval=interval)
-        st.caption("👆 單指左右滑動看歷史 K 棒、雙指縮放區間（自動更新時會保留你的縮放位置）")
-
-        m1, m2, m3 = st.columns(3)
-        m1.metric("20MA 均線", f"{ind['MA20']}", ind["MA20_bias_pct"])
-        m2.metric("60MA 均線", f"{ind['MA60']}", ind["MA60_bias_pct"])
-        m3.metric("14期 RSI", f"{ind['RSI_14']}", ind["RSI_interpretation"])
-
-        k1, k2, k3 = st.columns(3)
-        k1.metric("KD (9,3,3)", f"K{ind.get('K9', '-')} / D{ind.get('D9', '-')}", ind.get("KD_interpretation", ""))
-        k2.metric("MACD 動能", f"DIF {ind.get('DIF', '-')}", ind.get("MACD_interpretation", ""))
-        k3.metric("布林上下軌", f"{ind.get('BB_upper', '-')}", f"下軌 {ind.get('BB_lower', '-')}")
-
-        pe_str = f"{fund['pe_ratio']} 倍" if fund.get("pe_ratio") else "—"
-        pb_str = f"{fund['pb_ratio']} 倍" if fund.get("pb_ratio") else "—"
-        dy_str = f"{fund['dividend_yield_pct']}%" if fund.get("dividend_yield_pct") is not None else "—"
-        pos_52 = fund.get("pos_52w_pct", 50.0)
-
-        st.markdown(
-            f"""
-            <div class="holding-card" style="border-left-color:#38BDF8; margin-top:8px;">
-                <div class="hc-top">
-                    <span style="font-size:13px; font-weight:800; color:#E2E8F0;">📑 基本面估值與 52 週位階</span>
-                    <span class="hc-tag">{fund.get('sector', '—')}</span>
-                </div>
-                <div class="hc-grid-4">
-                    <div>本益比 (P/E)<span class="hc-num">{pe_str}</span></div>
-                    <div>股價淨值比<span class="hc-num">{pb_str}</span></div>
-                    <div>殖利率<span class="hc-num">{dy_str}</span></div>
-                    <div>52週位階<span class="hc-num">{pos_52}%</span></div>
-                </div>
-                <div style="font-size:11px; color:#94A3B8; margin-top:6px;">
-                    近一年區間：最低 <b>{fund.get('low_52w', '-')}</b> ～ 最高 <b>{fund.get('high_52w', '-')}</b>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        st.markdown("**🟢 關鍵支撐位（低接 / 停損參考）**")
-        sup_list = ta.get("support_levels_nearest_first") or []
-        sup_df = pd.DataFrame(sup_list) if len(sup_list) > 0 else pd.DataFrame([{"提示": "無低於現價支撐"}])
-        st.dataframe(sup_df, use_container_width=True, hide_index=True)
-
-        st.markdown("**🔴 關鍵壓力位（減碼 / 停利參考）**")
-        res_list = ta.get("resistance_levels_nearest_first") or []
-        res_df = pd.DataFrame(res_list) if len(res_list) > 0 else pd.DataFrame([{"提示": "無高於現價壓力"}])
-        st.dataframe(res_df, use_container_width=True, hide_index=True)
-    except Exception as e:
-        st.error(f"⚠️ 看盤模組載入異常：{e}")
-
-
-# =========================================================
-# 讀取最新帳務與頂部 App Header
-# =========================================================
-if "cached_inventory" not in st.session_state:
-    with st.spinner("同步即時報價與帳務..."):
-        st.session_state.cached_inventory = service.get_inventory()
-
-inv = st.session_state.cached_inventory
-holdings = inv.get("holdings", [])
-total_twd = inv.get("total_portfolio_value_twd", 0)
-total_pnl_twd = inv.get("total_unrealized_pnl_twd", 0)
-total_pnl_pct = inv.get("total_unrealized_pnl_pct", 0.0)
-usd_twd = inv.get("live_usd_twd_rate", 32.5)
-
-tw_val_twd = sum(h["market_value_twd"] for h in holdings if h["market"] == "TW")
-us_val_usd = sum(h["market_value_local"] for h in holdings if h["market"] in ("US", "CRYPTO"))
-us_val_twd = sum(h["market_value_twd"] for h in holdings if h["market"] in ("US", "CRYPTO"))
-
-st.markdown(
-    f"""
-    <div class="yt-app-header">
-        <div>
-            <span class="yt-badge">YUANTA AI</span>
-            <span class="yt-app-title">元大 AI 投資先生</span>
+with c2:
+    sign = "+" if total_pnl_twd >= 0 else ""
+    pnl_cls = "up-tw" if total_pnl_twd >= 0 else "down-tw"
+    st.markdown(
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-title">📊 未實現總損益 (TWD)</div>
+            <div class="kpi-value {pnl_cls}">{sign}NT$ {total_pnl_twd:,.0f}</div>
+            <div class="kpi-sub {pnl_cls}">總報酬率：{sign}{total_pnl_pct:.2f}%</div>
         </div>
-        <span class="yt-fx-pill">USD/TWD {usd_twd:.2f}</span>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("查看損益排行與對比圖 ➔", key="btn_kpi_pnl", use_container_width=True):
+        st.session_state["active_tab"] = "📊 帳務"
+        st.session_state["ledger_view_mode"] = "pnl"
+        st.rerun()
 
-pnl_cls = "tw-up" if total_pnl_twd > 0 else ("tw-down" if total_pnl_twd < 0 else "tw-flat")
-pnl_sign = "+" if total_pnl_twd > 0 else ""
+with c3:
+    tw_sign = "+" if tw_pnl_twd >= 0 else ""
+    tw_cls = "up-tw" if tw_pnl_twd >= 0 else "down-tw"
+    st.markdown(
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-title">🇹🇼 台股庫存 (TWD)</div>
+            <div class="kpi-value">NT$ {tw_total_twd:,.0f}</div>
+            <div class="kpi-sub {tw_cls}">未實現：{tw_sign}NT$ {tw_pnl_twd:,.0f}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("篩選台股與ETF配置 ➔", key="btn_kpi_tw", use_container_width=True):
+        st.session_state["active_tab"] = "📊 帳務"
+        st.session_state["ledger_view_mode"] = "tw"
+        st.rerun()
 
-st.markdown(
-    f"""
-    <div class="kpi-grid">
-        <div class="kpi-box">
-            <div class="kpi-label">總資產市值 (TWD)</div>
-            <div class="kpi-val">${total_twd:,.0f}</div>
-            <div class="kpi-sub tw-flat">共 {len(holdings)} 檔持股</div>
+with c4:
+    us_sign = "+" if usd_pnl_orig >= 0 else ""
+    us_cls = "up-tw" if usd_pnl_orig >= 0 else "down-tw"
+    st.markdown(
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-title">🇺🇸 海外 / 美元資產 (USD)</div>
+            <div class="kpi-value">$ {usd_total_orig:,.2f}</div>
+            <div class="kpi-sub {us_cls}">未實現：{us_sign}$ {usd_pnl_orig:,.2f}</div>
         </div>
-        <div class="kpi-box">
-            <div class="kpi-label">未實現總損益 (TWD)</div>
-            <div class="kpi-val {pnl_cls}">{pnl_sign}${total_pnl_twd:,.0f}</div>
-            <div class="kpi-sub {pnl_cls}">報酬 {pnl_sign}{total_pnl_pct:.2f}%</div>
-        </div>
-        <div class="kpi-box">
-            <div class="kpi-label">台股庫存 (TWD)</div>
-            <div class="kpi-val">${tw_val_twd:,.0f}</div>
-            <div class="kpi-sub tw-flat">元大現貨/ETF</div>
-        </div>
-        <div class="kpi-box">
-            <div class="kpi-label">海外 / 美元資產 (USD)</div>
-            <div class="kpi-val">${us_val_usd:,.2f}</div>
-            <div class="kpi-sub tw-flat">約 ${us_val_twd:,.0f} TWD</div>
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("篩選美股複委託與加密幣 ➔", key="btn_kpi_usd", use_container_width=True):
+        st.session_state["active_tab"] = "📊 帳務"
+        st.session_state["ledger_view_mode"] = "usd"
+        st.rerun()
 
-# =========================================================
-# 五大手機 App 導覽分頁（每個分頁獨立隔離保護）
-# =========================================================
-tab_inv, tab_kline, tab_trade, tab_ai, tab_sys = st.tabs(
-    ["📊 帳務", "📈 看盤", "⚡ 下單", "🤖 AI顧問", "⚙️ 設定"]
-)
+st.markdown("---")
 
-# ---------------------------------------------------------
-# 分頁 1：手機持股卡片清單
-# ---------------------------------------------------------
-with tab_inv:
-    try:
-        if st.button("🔄 刷新最新報價與損益", use_container_width=True):
-            st.session_state.pop("cached_inventory", None)
+# ==============================================================================
+# 7. 主導覽列（支援卡片點擊與一鍵看K線自動跳轉）
+# ==============================================================================
+NAV_ITEMS = ["📊 帳務", "📈 看盤", "🚀 急拉監控", "🔥 成交量Top50", "🪙 加密貨幣"]
+nav_cols = st.columns(len(NAV_ITEMS))
+for idx, label in enumerate(NAV_ITEMS):
+    with nav_cols[idx]:
+        btn_type = "primary" if st.session_state["active_tab"] == label else "secondary"
+        if st.button(label, key=f"nav_{idx}", type=btn_type, use_container_width=True):
+            st.session_state["active_tab"] = label
             st.rerun()
 
-        if not holdings:
-            st.info("尚無持股資料。請點上方「⚡ 下單 → ✏️ 新增/修改持股」新增如 `00403A`、`2330`、`NVDA`，或匯入 CSV / 貼上備份碼。")
-        else:
-            for h in holdings:
-                pnl_v = h["unrealized_pnl_local"]
-                pnl_p = h["unrealized_pnl_pct"]
-                day_p = h.get("day_change_pct", 0.0)
-                p_cls = "tw-up" if pnl_v > 0 else ("tw-down" if pnl_v < 0 else "tw-flat")
-                d_cls = "tw-up" if day_p > 0 else ("tw-down" if day_p < 0 else "tw-flat")
-                arrow = "▲" if pnl_v > 0 else ("▼" if pnl_v < 0 else "－")
-                disp_name = h.get("name", "")
-                title_str = f"{h['symbol']} {disp_name}" if disp_name and disp_name != h["symbol"] else h["symbol"]
+active_tab = st.session_state["active_tab"]
 
-                st.markdown(
-                    f"""
-                    <div class="holding-card">
-                        <div class="hc-top">
-                            <div>
-                                <span class="hc-sym">{title_str}</span>
-                                <span class="hc-tag">{h['broker']} ・ 佔比 {h['portfolio_weight_pct']}</span>
-                            </div>
-                            <div class="hc-pnl {p_cls}">{arrow} {pnl_v:+,.2f} ({pnl_p:+.2f}%)</div>
-                        </div>
-                        <div class="hc-grid">
-                            <div>庫存數量<span class="hc-num">{h['quantity']} {h['unit']}</span></div>
-                            <div>均價 / 現價<span class="hc-num">{h['avg_cost']} / {h['current_price']} <span class="{d_cls}" style="font-size:11px;">({day_p:+.2f}%)</span></span></div>
-                            <div>折合台幣<span class="hc-num">${h['market_value_twd']:,.0f}</span></div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
 
-            st.caption("資產配置比重 (TWD)")
-            alloc_df = pd.DataFrame(holdings)[["symbol", "market_value_twd"]].set_index("symbol")
-            st.bar_chart(alloc_df, color="#1976D2", height=200)
-    except Exception as e:
-        st.error(f"帳務顯示異常：{e}")
+# ==============================================================================
+# 分頁 1：📊 帳務（開檔案自動存檔 + 4大視角圖表 + 庫存管理）
+# ==============================================================================
+if active_tab == "📊 帳務":
+    st.subheader("📊 庫存帳務與資產視覺化")
 
-# ---------------------------------------------------------
-# 分頁 2：即時 1分K / 多週期交易所級看盤終端
-# ---------------------------------------------------------
-with tab_kline:
-    try:
-        default_presets = ["BTC", "ETH", "2330", "00403A", "NVDA", "0050", "VOO"]
-        holding_syms = [h["symbol"] for h in holdings]
-        merged_syms = list(dict.fromkeys(holding_syms + default_presets))
-
-        c1, c2 = st.columns([1.25, 1.75])
-        with c1:
-            sel_sym = st.selectbox("熱門與持股", merged_syms, label_visibility="collapsed")
-        with c2:
-            inp_sym = st.text_input(
-                "自訂代號",
-                value="",
-                placeholder="輸入 BTC、00403A、2330 或 NVDA",
-                label_visibility="collapsed",
+    # 開檔案即自動儲存區塊
+    with st.expander("📂 開啟庫存檔案（選取 .json 備份檔或元大證券 .csv 即自動載入並存檔）", expanded=len(st.session_state["portfolio"]) == 0):
+        up_col1, up_col2 = st.columns([2, 1])
+        with up_col1:
+            uploaded = st.file_uploader(
+                "拖曳或選取檔案（支援 yuanta_portfolio_ledger.json 或元大證券庫存明細 .csv）",
+                type=["json", "csv"],
+                key="ledger_uploader",
             )
-
-        tf_col, live_col = st.columns([1.85, 1.15])
-        with tf_col:
-            tf_label = st.radio(
-                "K線週期",
-                ["⚡ 1分K", "5分K", "15分K", "60分K", "📅 日K"],
-                horizontal=True,
-                label_visibility="collapsed",
+            if uploaded is not None:
+                raw_bytes = uploaded.getvalue()
+                file_hash = hashlib.md5(raw_bytes).hexdigest()
+                if file_hash != st.session_state["last_uploaded_hash"]:
+                    parsed = parse_uploaded_portfolio_file(raw_bytes, uploaded.name)
+                    st.session_state["last_uploaded_hash"] = file_hash
+                    if parsed:
+                        msg = _persist_portfolio(parsed)
+                        st.success(f"✅ 已從 `{uploaded.name}` 自動載入 **{len(parsed)}** 檔庫存並完成存檔！（{msg}）")
+                        st.rerun()
+                    else:
+                        st.error("⚠️ 無法從該檔案解析出有效庫存欄位，請確認包含股票代號與股數。")
+        with up_col2:
+            st.download_button(
+                label="⬇️ 下載最新 JSON 備份檔",
+                data=portfolio_json_str.encode("utf-8"),
+                file_name=LEDGER_FILE,
+                mime="application/json",
+                use_container_width=True,
             )
-        with live_col:
-            is_live = st.toggle("🔴 即時跳動(3秒)", value=True)
+            if st.session_state.get("last_save_msg"):
+                st.caption(f"💾 狀態：{st.session_state['last_save_msg']}")
 
-        tf_map = {"⚡ 1分K": "1m", "5分K": "5m", "15分K": "15m", "60分K": "60m", "📅 日K": "1d"}
-        chosen_interval = tf_map[tf_label]
-        active_target = inp_sym.strip().upper() if inp_sym.strip() else sel_sym
-
-        if hasattr(st, "fragment") and is_live:
-            @st.fragment(run_every=3)
-            def _live_kline_fragment():
-                render_kline_panel(active_target, chosen_interval, is_live_mode=True)
-
-            _live_kline_fragment()
-        else:
-            render_kline_panel(active_target, chosen_interval, is_live_mode=False)
-    except Exception as e:
-        st.error(f"看盤分頁異常：{e}")
-
-# ---------------------------------------------------------
-# 分頁 3：直接新增/修改持股、成交記帳、委託試算與 CSV 同步
-# ---------------------------------------------------------
-with tab_trade:
-    try:
-        sub_mode = st.radio(
-            "選擇功能",
-            ["✏️ 新增/修改持股", "📒 成交記帳", "⚡ 委託試算", "📤 匯入CSV"],
-            horizontal=True,
-            label_visibility="collapsed",
-        )
-
-        if sub_mode == "✏️ 新增/修改持股":
-            st.caption("直接設定目前庫存（如新增 `00403A`、`2330`、`NVDA`；數量填 `0` 可刪除該檔）：")
-            with st.form("direct_upsert_form"):
-                d_sym = st.text_input("股票 / ETF 代號（例如 00403A、2330、NVDA）", value="00403A")
-                d_mkt = st.selectbox(
-                    "市場別（自動辨識或手動指定）",
-                    ["AUTO", "TW", "US", "CRYPTO"],
-                    format_func=lambda x: {
-                        "AUTO": "🤖 自動判斷（推薦：00403A / 2330 自動為台股）",
-                        "TW": "🇹🇼 台股現貨 / ETF（單位：張，幣別：TWD）",
-                        "US": "🇺🇸 美股複委託（單位：股，幣別：USD）",
-                        "CRYPTO": "🪙 加密貨幣（單位：顆，幣別：USD）",
-                    }[x],
-                )
-                d_qty = st.number_input("持有數量（台股填「張」，如 15.3 張；美股填「股」；填 0 為刪除）", min_value=0.0, value=15.3, step=0.1, format="%.4f")
-                d_cost = st.number_input("成本均價（台股 TWD / 美股 USD）", min_value=0.0, value=9.22, step=0.01, format="%.2f")
-                go_upsert = st.form_submit_button("💾 立即儲存至庫存帳本", type="primary", use_container_width=True)
-
-            if go_upsert:
-                chosen_mkt = None if d_mkt == "AUTO" else d_mkt
-                res = service.portfolio.upsert_holding_direct(d_sym.strip().upper(), float(d_qty), float(d_cost), market=chosen_mkt)
-                if res.get("status") in ("saved", "deleted"):
-                    st.session_state.pop("cached_inventory", None)
-                    st.success(f"✅ 已更新：{res}")
-                    st.rerun()
-                else:
-                    st.error(f"❌ 儲存失敗：{res.get('message')}")
-
-        elif sub_mode == "📒 成交記帳":
-            st.caption("在元大投資先生 App 買賣成交後，於此登錄即可自動重算庫存與均價：")
-            with st.form("mobile_record_form"):
-                r_sym = st.text_input("標的代號（如 00403A、2330、NVDA 或 BTC）", value="00403A")
-                r_act = st.radio("成交方向", ["Buy", "Sell"], horizontal=True, format_func=lambda x: "🔴 買進成交" if x == "Buy" else "🟢 賣出成交")
-                r_price = st.number_input("成交均價（台股 TWD / 美股與幣種 USD）", min_value=0.01, value=9.22, step=0.01)
-                r_qty = st.number_input("成交數量（台股：張 / 美股：股 / 幣：顆）", min_value=0.0001, value=1.0, step=0.5)
-                r_fee = st.number_input("手續費（選填，TWD 或 USD）", min_value=0.0, value=0.0, step=1.0)
-                go_rec = st.form_submit_button("💾 寫入成交紀錄", type="primary", use_container_width=True)
-
-            if go_rec:
-                rec_res = service.record_trade_execution(r_sym.strip().upper(), r_act, float(r_price), float(r_qty), float(r_fee))
-                if rec_res.get("status") == "updated":
-                    st.session_state.pop("cached_inventory", None)
-                    st.success(f"✅ 記帳完成：{rec_res}")
-                    st.rerun()
-                else:
-                    st.error(f"❌ 失敗：{rec_res.get('message')}")
-
-        elif sub_mode == "⚡ 委託試算":
-            st.caption("輸入預計買賣條件，系統通過風控檢查後會產出下單指令卡：")
-            with st.form("mobile_order_form"):
-                o_sym = st.text_input("標的代號（台股如 2330、00403A；美股如 NVDA）", value="00403A")
-                o_act = st.radio("買賣方向", ["Buy", "Sell"], horizontal=True, format_func=lambda x: "🔴 買進 (Buy)" if x == "Buy" else "🟢 賣出 (Sell)")
-                o_price = st.number_input("委託限價（台股 TWD / 美股與幣種 USD）", min_value=0.01, value=9.22, step=0.05)
-                o_qty = st.number_input("委託數量（台股：張 / 美股：股 / 幣：顆）", min_value=0.0001, value=2.0, step=1.0)
-                go_ticket = st.form_submit_button("產生投資先生下單指令卡", type="primary", use_container_width=True)
-
-            if go_ticket:
-                res = service.prepare_yuanta_order_ticket(o_sym.strip().upper(), o_act, float(o_price), float(o_qty))
-                if res.get("status") == "blocked_by_risk_guard":
-                    st.error(f"🛑 {res.get('reason')}")
-                elif res.get("status") == "error":
-                    st.error(f"❌ {res.get('message')}")
-                else:
-                    st.success("✅ 風控檢查通過！請切換至官方 App 依下列規格下單：")
-                    st.json(res["ticket"])
-
-        else:
-            st.caption("直接上傳從元大證券匯出的台股或美股庫存 CSV，一鍵覆蓋同步帳本：")
-            up_csv = st.file_uploader("選擇 CSV 檔案", type=["csv"])
-            if up_csv is not None:
-                prev = service.portfolio.import_from_csv(up_csv.getvalue(), dry_run=True)
-                if prev.get("status") == "error":
-                    st.error(f"❌ {prev.get('message')}")
-                else:
-                    st.info(f"📋 已解析出 **{prev['count']} 檔**持股：")
-                    rows = [
-                        {
-                            "市場": info["market"],
-                            "代號": sym,
-                            "數量": f"{info['quantity']} {'張' if info['market'] == 'TW' else '股'}",
-                            "均價": round(info["avg_cost"], 2),
-                        }
-                        for sym, info in prev["holdings"].items()
-                    ]
-                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-                    if st.button("✅ 確認覆蓋同步帳本", type="primary", use_container_width=True):
-                        sync = service.portfolio.import_from_csv(up_csv.getvalue(), dry_run=False)
-                        if sync.get("status") == "synced":
-                            st.session_state.pop("cached_inventory", None)
-                            st.success(f"🎉 已同步 {sync['count']} 檔持股！")
-                            st.rerun()
-    except Exception as e:
-        st.error(f"下單/帳務操作異常：{e}")
-
-# ---------------------------------------------------------
-# 分頁 4：AI 投資顧問對話室
-# ---------------------------------------------------------
-with tab_ai:
-    try:
-        api_key = get_secret("GEMINI_API_KEY")
-        if not api_key:
-            st.warning("⚠️ 尚未設定 `GEMINI_API_KEY`。請在 Streamlit Cloud 的 `Settings → Secrets` 填入後重新整理頁面。")
-        else:
-            b1, b2 = st.columns(2)
-            q_prompt = None
-            if b1.button("📋 一鍵健檢全部庫存", use_container_width=True):
-                q_prompt = "請查詢我目前所有台美股庫存，結合均線、KD、MACD、RSI 與基本面估值，給出具體支撐壓力與操作建議。"
-            if b2.button("🧹 清除對話", use_container_width=True):
-                st.session_state.messages = []
+    # 視角切換列
+    view_labels = {
+        "all": "💰 全部庫存明細與總資產配置",
+        "pnl": "📊 損益排行榜與紅漲綠跌報酬率對比",
+        "tw": "🇹🇼 台股庫存（上市 / 上櫃 / 主動式 ETF）",
+        "usd": "🇺🇸 海外 / 美元資產（美股複委託＋加密貨幣）",
+    }
+    mode_cols = st.columns(4)
+    for idx, (m_key, m_label) in enumerate(view_labels.items()):
+        with mode_cols[idx]:
+            if st.button(
+                m_label,
+                key=f"vmode_{m_key}",
+                type="primary" if st.session_state["ledger_view_mode"] == m_key else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["ledger_view_mode"] = m_key
                 st.rerun()
 
-            for msg in st.session_state.messages:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
+    view_mode = st.session_state["ledger_view_mode"]
 
-            u_prompt = st.chat_input("問 AI（例如：分析 00403A、分析 BTC 或試算買進 2 股 NVDA）...")
-            active_q = q_prompt or u_prompt
-
-            if active_q:
-                st.session_state.messages.append({"role": "user", "content": active_q})
-                with st.chat_message("user"):
-                    st.markdown(active_q)
-
-                with st.chat_message("assistant"):
-                    with st.spinner("元大 AI 投顧分析中..."):
-                        reply = run_gemini_advisor(
-                            api_key=api_key,
-                            svc=service,
-                            history=st.session_state.messages[:-1],
-                            user_prompt=active_q,
-                        )
-                        st.markdown(reply)
-                st.session_state.messages.append({"role": "assistant", "content": reply})
-                st.session_state.pop("cached_inventory", None)
-    except Exception as e:
-        st.error(f"AI 顧問模組異常：{e}")
-
-# ---------------------------------------------------------
-# 分頁 5：雲端防資料丟失備份、風控護欄、LINE 推播與安全鎖定
-# ---------------------------------------------------------
-with tab_sys:
-    try:
-        st.markdown("#### ☁️ 雲端資料防丟失狀態與一鍵備份")
-        has_gh = bool(get_secret("GITHUB_TOKEN"))
-        has_secret_bak = bool(get_secret("PORTFOLIO_BACKUP_JSON"))
-
-        if has_gh:
-            st.success("✅ **GitHub 自動雲端同步已啟用**：每次記帳或修改持股皆會自動寫入您的 GitHub 倉庫，重啟永不遺失。")
-        elif has_secret_bak:
-            st.info("ℹ️ **Secrets 備份種子已啟用**：每次重啟會自動從 `PORTFOLIO_BACKUP_JSON` 還原持股。")
+    if val_df.empty:
+        st.info("目前尚無庫存資料。您可於上方開啟 `.json` / 元大 `.csv` 檔案，或在下方手動新增持股。")
+    else:
+        if view_mode == "tw":
+            disp_df = val_df[val_df["市場"] == "TW"].copy()
+        elif view_mode == "usd":
+            disp_df = val_df[val_df["市場"].isin(["US", "CRYPTO"])].copy()
+        elif view_mode == "pnl":
+            disp_df = val_df.sort_values("台幣損益(TWD)", ascending=False).copy()
         else:
-            st.warning(
-                "⚠️ **目前僅存於暫存容器**：Streamlit Cloud 每次更新程式重啟時會清空暫存檔案。"
-                "建議複製下方「帳本備份碼」貼到 Streamlit Secrets 的 `PORTFOLIO_BACKUP_JSON`（或設定 `GITHUB_TOKEN` 自動同步），資料就永遠不會遺失！"
+            disp_df = val_df.sort_values("台幣市值(TWD)", ascending=False).copy()
+
+        if disp_df.empty:
+            st.warning("此分類目前沒有持有標的。")
+        else:
+            chart_c1, chart_c2 = st.columns(2)
+            if view_mode == "pnl":
+                with chart_c1:
+                    colors_pnl = ["#ef4444" if v >= 0 else "#22c55e" for v in disp_df["台幣損益(TWD)"]]
+                    fig_pnl = go.Figure(
+                        go.Bar(
+                            x=disp_df["名稱"],
+                            y=disp_df["台幣損益(TWD)"],
+                            marker_color=colors_pnl,
+                            text=[f"{v:+,.0f}" for v in disp_df["台幣損益(TWD)"]],
+                            textposition="outside",
+                        )
+                    )
+                    fig_pnl.update_layout(title="未實現損益排行 (TWD)｜紅漲綠跌", height=360, margin=dict(t=45, b=20))
+                    st.plotly_chart(fig_pnl, use_container_width=True)
+
+                with chart_c2:
+                    colors_ret = ["#ef4444" if v >= 0 else "#22c55e" for v in disp_df["報酬率(%)"]]
+                    fig_ret = go.Figure(
+                        go.Bar(
+                            x=disp_df["名稱"],
+                            y=disp_df["報酬率(%)"],
+                            marker_color=colors_ret,
+                            text=[f"{v:+.2f}%" for v in disp_df["報酬率(%)"]],
+                            textposition="outside",
+                        )
+                    )
+                    fig_ret.update_layout(title="各檔報酬率對比 (%)", height=360, margin=dict(t=45, b=20))
+                    st.plotly_chart(fig_ret, use_container_width=True)
+            else:
+                val_col = "原幣市值" if view_mode == "usd" else "台幣市值(TWD)"
+                unit_txt = "USD" if view_mode == "usd" else "TWD"
+                with chart_c1:
+                    fig_pie = px.pie(
+                        disp_df,
+                        names="名稱",
+                        values=val_col,
+                        title=f"資產配置比例 ({unit_txt})",
+                        hole=0.42,
+                    )
+                    fig_pie.update_layout(height=360, margin=dict(t=45, b=20))
+                    st.plotly_chart(fig_pie, use_container_width=True)
+
+                with chart_c2:
+                    fig_bar = px.bar(
+                        disp_df.sort_values(val_col, ascending=True),
+                        x=val_col,
+                        y="名稱",
+                        orientation="h",
+                        title=f"各檔市值分布 ({unit_txt})",
+                        text_auto=",.0f" if unit_txt == "TWD" else ",.2f",
+                    )
+                    fig_bar.update_layout(height=360, margin=dict(t=45, b=20))
+                    st.plotly_chart(fig_bar, use_container_width=True)
+
+            st.dataframe(
+                disp_df.drop(columns=["yf_ticker"]),
+                use_container_width=True,
+                hide_index=True,
             )
 
-        raw_ledger_obj = service.portfolio.load_raw_ledger()
-        compact_ledger_json = json.dumps(raw_ledger_obj, ensure_ascii=False)
-        pretty_ledger_json = json.dumps(raw_ledger_obj, indent=2, ensure_ascii=False)
+            # 一鍵跳轉看盤
+            q_c1, q_c2 = st.columns([3, 1])
+            with q_c1:
+                pick_row = st.selectbox(
+                    "選擇庫存標的直接開啟技術分析 K 線",
+                    options=disp_df["代號"].tolist(),
+                    format_func=lambda s: f"{s} - {disp_df.loc[disp_df['代號'] == s, '名稱'].iloc[0]}",
+                )
+            with q_c2:
+                st.write("")
+                st.write("")
+                if st.button("📈 一鍵看 K 線", key="ledger_jump_k", use_container_width=True):
+                    mkt_sel = disp_df.loc[disp_df["代號"] == pick_row, "市場"].iloc[0]
+                    jump_to_chart(pick_row, mkt_sel)
+                    st.rerun()
 
-        with st.expander("📋 手機一鍵複製備份碼 / 貼上還原（免找下載檔案）", expanded=True):
-            st.caption("1️⃣ 複製下方整段文字備份（可存到 LINE Keep 或 Streamlit Secrets）：")
-            st.code(compact_ledger_json, language="json")
+    # 新增 / 修改 / 刪除持股（每次異動全自動存取）
+    st.markdown("#### ✍️ 新增 / 更新 / 刪除庫存（每次異動自動存檔）")
+    with st.form("add_edit_holding_form", clear_on_submit=True):
+        fc1, fc2, fc3, fc4, fc5 = st.columns([1.2, 1.5, 1, 1.2, 1.2])
+        with fc1:
+            f_sym = st.text_input("代號 (如 2330 / NVDA / BTC)")
+        with fc2:
+            f_name = st.text_input("名稱 (選填，如 台積電)")
+        with fc3:
+            f_mkt = st.selectbox("市場", ["TW", "US", "CRYPTO"])
+        with fc4:
+            f_shares = st.number_input("持有股數/顆數", min_value=0.0, step=1.0, format="%.4f")
+        with fc5:
+            f_cost = st.number_input("成本均價", min_value=0.0, step=0.1, format="%.4f")
 
-            st.caption("2️⃣ 貼上先前複製的備份文字，一鍵還原全部庫存：")
-            pasted_json = st.text_area("貼上備份 JSON", height=90, placeholder='{"holdings": {...}}', label_visibility="collapsed")
-            if st.button("♻️ 立即從貼上文字還原庫存", type="primary", use_container_width=True):
-                try:
-                    parsed_p = json.loads(pasted_json.strip())
-                    if isinstance(parsed_p, dict) and "holdings" in parsed_p:
-                        service.portfolio.save_raw_ledger(parsed_p)
-                        st.session_state.pop("cached_inventory", None)
-                        st.success(f"✅ 已成功還原 {len(parsed_p['holdings'])} 檔持股！")
-                        st.rerun()
-                    else:
-                        st.error("❌ 格式錯誤：內容必須包含 `holdings` 欄位。")
-                except Exception as e:
-                    st.error(f"❌ JSON 解析失敗：{e}")
-
-        st.download_button(
-            label="⬇️ 下載庫存帳本備份檔 (.json)",
-            data=pretty_ledger_json.encode("utf-8"),
-            file_name=f"yuanta_backup_{datetime.now().strftime('%Y%m%d')}.json",
-            mime="application/json",
-            use_container_width=True,
-        )
-        restore_file = st.file_uploader("從 .json 備份檔還原庫存", type=["json"], key="restore_json_uploader")
-        if restore_file is not None:
-            if st.button("♻️ 確認從檔案還原帳本", use_container_width=True):
-                try:
-                    restored_data = json.loads(restore_file.getvalue().decode("utf-8"))
-                    if "holdings" in restored_data:
-                        service.portfolio.save_raw_ledger(restored_data)
-                        st.session_state.pop("cached_inventory", None)
-                        st.success("✅ 帳本已成功還原！")
-                        st.rerun()
-                    else:
-                        st.error("❌ JSON 格式不正確（缺少 holdings 欄位）。")
-                except Exception as e:
-                    st.error(f"❌ 還原失敗：{e}")
-
-        st.divider()
-        st.markdown("#### 📲 LINE 盤前自動健檢與即時測試")
-        st.caption(f"內建排程器運作中（啟動於 {scheduler_state['started_at']}）：平日台股 08:15、美股開盤前 45 分鐘自動推播。")
-        l1, l2 = st.columns(2)
-        if l1.button("推送台股快報", use_container_width=True):
-            with st.spinner("發送中..."):
-                ok, msg = service.send_line_brief("TW")
-            (st.success if ok else st.error)(msg)
-        if l2.button("推送美股快報", use_container_width=True):
-            with st.spinner("發送中..."):
-                ok, msg = service.send_line_brief("US")
-            (st.success if ok else st.error)(msg)
-
-        st.divider()
-        st.markdown("#### 🛡️ 風控護欄設定")
-        cfg = service.risk_guard.config
-        with st.form("mobile_risk_form"):
-            tw_amt = st.number_input("台股單筆上限 (TWD)", min_value=1000.0, value=float(cfg.tw_max_order_amount), step=10000.0)
-            tw_qty = st.number_input("台股單筆最大張數", min_value=1.0, value=float(cfg.tw_max_order_qty), step=1.0)
-            tw_wl = st.text_input("台股白名單", value=",".join(cfg.tw_allowed_symbols))
-            us_amt = st.number_input("美股 / 幣種單筆上限 (USD)", min_value=100.0, value=float(cfg.us_max_order_amount), step=500.0)
-            us_qty = st.number_input("美股 / 幣種單筆最大數量", min_value=1.0, value=float(cfg.us_max_order_qty), step=1.0)
-            us_wl = st.text_input("美股 / 幣種白名單", value=",".join(cfg.us_allowed_symbols))
-            dev_pct = st.slider("價格偏離市價容許上限 (%)", 1, 10, int(cfg.max_price_deviation * 100))
-            if st.form_submit_button("💾 儲存風控設定", type="primary", use_container_width=True):
-                cfg.tw_max_order_amount = tw_amt
-                cfg.tw_max_order_qty = tw_qty
-                cfg.tw_allowed_symbols = tuple(s.strip().upper() for s in tw_wl.split(",") if s.strip())
-                cfg.us_max_order_amount = us_amt
-                cfg.us_max_order_qty = us_qty
-                cfg.us_allowed_symbols = tuple(s.strip().upper() for s in us_wl.split(",") if s.strip())
-                cfg.max_price_deviation = dev_pct / 100.0
-                st.success("✅ 風控設定已更新！")
-
-        st.divider()
-        if st.button("🔒 立即鎖定 App 畫面", use_container_width=True):
-            st.session_state.authenticated = False
+        submitted = st.form_submit_button("💾 儲存持股（自動覆蓋同代號並存檔）", use_container_width=True)
+        if submitted and f_sym.strip():
+            sym_clean = f_sym.strip().upper()
+            curr_list = [r for r in st.session_state["portfolio"] if r["symbol"] != sym_clean]
+            if f_shares > 0:
+                curr_list.append({
+                    "symbol": sym_clean,
+                    "name": f_name.strip() or sym_clean,
+                    "market": f_mkt,
+                    "shares": f_shares,
+                    "avg_cost": f_cost,
+                    "currency": "TWD" if f_mkt == "TW" else "USD",
+                })
+            msg = _persist_portfolio(curr_list)
+            st.success(f"已更新 {sym_clean}（{msg}）")
             st.rerun()
-    except Exception as e:
-        st.error(f"設定分頁異常：{e}")
+
+    if st.session_state["portfolio"]:
+        del_c1, del_c2 = st.columns([3, 1])
+        with del_c1:
+            del_sym = st.selectbox(
+                "選擇要刪除的庫存標的",
+                options=[r["symbol"] for r in st.session_state["portfolio"]],
+                key="del_holding_select",
+            )
+        with del_c2:
+            st.write("")
+            st.write("")
+            if st.button("🗑️ 刪除並自動存檔", key="btn_del_holding", use_container_width=True):
+                updated = [r for r in st.session_state["portfolio"] if r["symbol"] != del_sym]
+                _persist_portfolio(updated)
+                st.rerun()
+
+
+# ==============================================================================
+# 分頁 2：📈 看盤（價量參考線・趨勢線・技術分析線選擇器）
+# ==============================================================================
+elif active_tab == "📈 看盤":
+    st.subheader("📈 專業看盤與多維度價量／趨勢線分析")
+
+    top_c1, top_c2, top_c3, top_c4 = st.columns([1.4, 1, 1, 1])
+    with top_c1:
+        sym_input = st.text_input("輸入標的代號（台股如 2330 / 美股如 NVDA / 加密幣如 BTC）", value=st.session_state["chart_symbol"])
+    with top_c2:
+        mkt_options = ["TW", "US", "CRYPTO"]
+        default_mkt_idx = mkt_options.index(st.session_state["chart_market"]) if st.session_state["chart_market"] in mkt_options else 0
+        mkt_input = st.selectbox("市場", mkt_options, index=default_mkt_idx)
+    with top_c3:
+        interval_input = st.selectbox("K線週期", ["1d", "1wk", "60m", "15m", "5m"], index=0)
+    with top_c4:
+        period_map = {"1d": "6mo", "1wk": "2y", "60m": "1mo", "15m": "5d", "5m": "5d"}
+        period_input = st.selectbox("資料區間", ["5d", "1mo", "3mo", "6mo", "1y", "2y"], index=["5d", "1mo", "3mo", "6mo", "1y", "2y"].index(period_map[interval_input]))
+
+    st.session_state["chart_symbol"] = sym_input.strip().upper()
+    st.session_state["chart_market"] = mkt_input
+
+    st.markdown("#### 📐 價量參考線・趨勢線・技術分析線選擇器")
+    sel_c1, sel_c2, sel_c3 = st.columns(3)
+    with sel_c1:
+        pv_lines = st.multiselect(
+            "價量參考線",
+            options=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線", "最大單根爆量K棒參考線", "昨收 / 開盤參考線"],
+            default=["VWAP (成交量加權均價)", "POC 籌碼最大量價位線"],
+        )
+    with sel_c2:
+        trend_lines = st.multiselect(
+            "趨勢線與通道",
+            options=["線性回歸趨勢線 (±1.5σ)", "自動高低點壓力/支撐趨勢線", "費波那契回檔線 (0.236~0.786)", "布林通道 (20, 2σ)"],
+            default=["線性回歸趨勢線 (±1.5σ)"],
+        )
+    with sel_c3:
+        ma_sub_lines = st.multiselect(
+            "均線與副圖指標（可同時多選副圖）",
+            options=["MA5/10/20/60", "EMA12/26", "成交量 + 5均量", "MACD", "KD (9,3,3)", "RSI (14)"],
+            default=["MA5/10/20/60", "成交量 + 5均量", "MACD"],
+        )
+
+    raw_df = fetch_ohlcv(sym_input, mkt_input, interval=interval_input, period=period_input)
+    if raw_df.empty or len(raw_df) < 5:
+        st.error(f"無法取得 `{sym_input}` ({mkt_input}) 的歷史 K 線資料，請確認代號是否正確。")
+    else:
+        df = compute_indicators(raw_df)
+        pv_info = compute_price_volume_levels(df)
+        tr_info = compute_trendlines_and_fib(df)
+
+        # 決定副圖數量
+        sub_panels = [p for p in ("成交量 + 5均量", "MACD", "KD (9,3,3)", "RSI (14)") if p in ma_sub_lines]
+        total_rows = 1 + len(sub_panels)
+        row_heights = [0.55] + [round(0.45 / max(1, len(sub_panels)), 2)] * len(sub_panels)
+
+        fig = make_subplots(
+            rows=total_rows,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.03,
+            row_heights=row_heights,
+        )
+
+        # 主圖：台灣紅漲綠跌 K 線
+        fig.add_trace(
+            go.Candlestick(
+                x=df.index,
+                open=df["Open"],
+                high=df["High"],
+                low=df["Low"],
+                close=df["Close"],
+                name=sym_input,
+                increasing_line_color="#ef4444",
+                increasing_fillcolor="#ef4444",
+                decreasing_line_color="#22c55e",
+                decreasing_fillcolor="#22c55e",
+            ),
+            row=1,
+            col=1,
+        )
+
+        # 均線
+        if "MA5/10/20/60" in ma_sub_lines:
+            for ma_col, clr in [("MA5", "#facc15"), ("MA10", "#38bdf8"), ("MA20", "#a855f7"), ("MA60", "#fb923c")]:
+                fig.add_trace(go.Scatter(x=df.index, y=df[ma_col], mode="lines", name=ma_col, line=dict(width=1.3, color=clr)), row=1, col=1)
+
+        if "EMA12/26" in ma_sub_lines:
+            fig.add_trace(go.Scatter(x=df.index, y=df["EMA12"], mode="lines", name="EMA12", line=dict(width=1.3, dash="dot", color="#2dd4bf")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df["EMA26"], mode="lines", name="EMA26", line=dict(width=1.3, dash="dot", color="#f472b6")), row=1, col=1)
+
+        # 價量參考線
+        if "VWAP (成交量加權均價)" in pv_lines:
+            fig.add_trace(go.Scatter(x=df.index, y=df["VWAP"], mode="lines", name="VWAP", line=dict(width=2, color="#eab308")), row=1, col=1)
+
+        if "POC 籌碼最大量價位線" in pv_lines:
+            fig.add_hline(y=pv_info["poc"], line_dash="dash", line_color="#f97316", annotation_text=f"POC 籌碼密集 {pv_info['poc']}", row=1, col=1)
+
+        if "最大單根爆量K棒參考線" in pv_lines:
+            fig.add_hline(y=pv_info["max_vol_close"], line_dash="dashdot", line_color="#ec4899", annotation_text=f"爆量K收盤 {pv_info['max_vol_close']}", row=1, col=1)
+
+        if "昨收 / 開盤參考線" in pv_lines:
+            fig.add_hline(y=pv_info["prev_close"], line_dash="dot", line_color="#94a3b8", annotation_text=f"昨收 {pv_info['prev_close']}", row=1, col=1)
+            fig.add_hline(y=pv_info["day_open"], line_dash="dot", line_color="#60a5fa", annotation_text=f"開盤 {pv_info['day_open']}", row=1, col=1)
+
+        # 趨勢線與通道
+        if "線性回歸趨勢線 (±1.5σ)" in trend_lines:
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_mid"], mode="lines", name="線性回歸中軸", line=dict(width=1.6, color="#38bdf8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_upper"], mode="lines", name="+1.5σ 通道上緣", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["reg_lower"], mode="lines", name="-1.5σ 通道下緣", line=dict(width=1.1, dash="dash", color="#38bdf8")), row=1, col=1)
+
+        if "自動高低點壓力/支撐趨勢線" in trend_lines:
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["res_line"], mode="lines", name="自動壓力趨勢線", line=dict(width=1.5, dash="dash", color="#f87171")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=tr_info["sup_line"], mode="lines", name="自動支撐趨勢線", line=dict(width=1.5, dash="dash", color="#4ade80")), row=1, col=1)
+
+        if "費波那契回檔線 (0.236~0.786)" in trend_lines:
+            for fib_name, fib_val in tr_info["fib"].items():
+                fig.add_hline(y=fib_val, line_dash="dot", line_width=1, line_color="#c084fc", annotation_text=f"{fib_name}: {fib_val}", row=1, col=1)
+
+        if "布林通道 (20, 2σ)" in trend_lines:
+            fig.add_trace(go.Scatter(x=df.index, y=df["BB_UPPER"], mode="lines", name="BB 上軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df.index, y=df["BB_LOWER"], mode="lines", name="BB 下軌", line=dict(width=1.1, color="#94a3b8")), row=1, col=1)
+
+        # 副圖繪製
+        for idx_p, panel_name in enumerate(sub_panels, start=2):
+            if panel_name == "成交量 + 5均量":
+                vol_colors = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df["Close"], df["Open"])]
+                fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="成交量", marker_color=vol_colors), row=idx_p, col=1)
+                fig.add_trace(go.Scatter(x=df.index, y=df["VOL_MA5"], mode="lines", name="5均量", line=dict(color="#facc15", width=1.4)), row=idx_p, col=1)
+            elif panel_name == "MACD":
+                hist_colors = ["#ef4444" if v >= 0 else "#22c55e" for v in df["MACD_HIST"]]
+                fig.add_trace(go.Bar(x=df.index, y=df["MACD_HIST"], name="MACD柱", marker_color=hist_colors), row=idx_p, col=1)
+                fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="DIF", line=dict(color="#38bdf8", width=1.3)), row=idx_p, col=1)
+                fig.add_trace(go.Scatter(x=df.index, y=df["MACD_SIGNAL"], mode="lines", name="MACD", line=dict(color="#f97316", width=1.3)), row=idx_p, col=1)
+            elif panel_name == "KD (9,3,3)":
+                fig.add_trace(go.Scatter(x=df.index, y=df["K"], mode="lines", name="K(9)", line=dict(color="#facc15", width=1.4)), row=idx_p, col=1)
+                fig.add_trace(go.Scatter(x=df.index, y=df["D"], mode="lines", name="D(9)", line=dict(color="#38bdf8", width=1.4)), row=idx_p, col=1)
+                fig.add_hline(y=80, line_dash="dot", line_color="#ef4444", row=idx_p, col=1)
+                fig.add_hline(y=20, line_dash="dot", line_color="#22c55e", row=idx_p, col=1)
+            elif panel_name == "RSI (14)":
+                fig.add_trace(go.Scatter(x=df.index, y=df["RSI14"], mode="lines", name="RSI(14)", line=dict(color="#c084fc", width=1.5)), row=idx_p, col=1)
+                fig.add_hline(y=70, line_dash="dot", line_color="#ef4444", row=idx_p, col=1)
+                fig.add_hline(y=30, line_dash="dot", line_color="#22c55e", row=idx_p, col=1)
+
+        fig.update_layout(
+            height=520 + 130 * len(sub_panels),
+            xaxis_rangeslider_visible=False,
+            template="plotly_dark",
+            margin=dict(t=35, b=20, l=20, r=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+
+# ==============================================================================
+# 分頁 3：🚀 急拉監控（台股 / 美股雙分頁 + 15分鐘 5分K 短線急拉斜率掃描）
+# ==============================================================================
+elif active_tab == "🚀 急拉監控":
+    st.subheader("🚀 盤中急拉動能監控（漲幅動能＋日內振幅＋近高點強度）")
+
+    sub_tw, sub_us = st.tabs(["🇹🇼 台股急拉監控", "🇺🇸 美股急拉監控"])
+
+    with sub_tw:
+        tw_all = cached_tw_market()
+        tw_surge = compute_surge_ranking(tw_all, top_n=30)
+        if tw_surge.empty:
+            st.warning("目前無法取得台股即時盤中急拉資料。")
+        else:
+            sc1, sc2 = st.columns([2, 1])
+            with sc1:
+                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（台股前15強）", key="scan_tw_5m"):
+                    with st.spinner("正在掃描最新 3 根 5分K 斜率與量能..."):
+                        slope_df = scan_15m_5m_slope(tw_surge["代號"].tolist(), market="TW")
+                    if not slope_df.empty:
+                        st.dataframe(slope_df, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("目前非盤中或暫無 5分K 分時資料。")
+            with sc2:
+                pick_tw = st.selectbox("一鍵跳轉看 K 線", tw_surge["代號"].tolist(), key="surge_pick_tw")
+                if st.button("📈 看台股 K 線", key="surge_btn_tw", use_container_width=True):
+                    jump_to_chart(pick_tw, "TW")
+                    st.rerun()
+
+            st.dataframe(tw_surge, use_container_width=True)
+
+    with sub_us:
+        us_all = cached_us_market()
+        us_surge = compute_surge_ranking(us_all, top_n=30)
+        if us_surge.empty:
+            st.warning("目前無法取得美股即時急拉資料。")
+        else:
+            sc1, sc2 = st.columns([2, 1])
+            with sc1:
+                if st.button("⚡ 掃描最新 15 分鐘 5分K 短線急拉斜率（美股前15強）", key="scan_us_5m"):
+                    with st.spinner("正在掃描美股最新 3 根 5分K 斜率與量能..."):
+                        slope_us_df = scan_15m_5m_slope(us_surge["代號"].tolist(), market="US")
+                    if not slope_us_df.empty:
+                        st.dataframe(slope_us_df, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("暫無美股 5分K 分時資料。")
+            with sc2:
+                pick_us = st.selectbox("一鍵跳轉看 K 線", us_surge["代號"].tolist(), key="surge_pick_us")
+                if st.button("📈 看美股 K 線", key="surge_btn_us", use_container_width=True):
+                    jump_to_chart(pick_us, "US")
+                    st.rerun()
+
+            st.dataframe(us_surge, use_container_width=True)
+
+
+# ==============================================================================
+# 分頁 4：🔥 成交量Top50（台股上市＋上櫃合併 / 美股 NASDAQ+NYSE 合併）
+# ==============================================================================
+elif active_tab == "🔥 成交量Top50":
+    st.subheader("🔥 當日成交量前 50 大排行榜")
+
+    vol_tw_tab, vol_us_tab = st.tabs(["🇹🇼 台股成交量前50大（張）", "🇺🇸 美股成交量前50大（百萬股）"])
+
+    with vol_tw_tab:
+        tw_all = cached_tw_market()
+        if tw_all.empty:
+            st.warning("暫無台股成交量資料。")
+        else:
+            top50_tw = tw_all.sort_values("成交量(張)", ascending=False).head(50).reset_index(drop=True)
+            top50_tw.index = top50_tw.index + 1
+
+            top15_tw = top50_tw.head(15)
+            bar_colors = ["#ef4444" if x >= 0 else "#22c55e" for x in top15_tw["漲跌幅(%)"]]
+            fig_vtw = go.Figure(
+                go.Bar(
+                    x=top15_tw["代號"] + " " + top15_tw["名稱"],
+                    y=top15_tw["成交量(張)"],
+                    marker_color=bar_colors,
+                    text=[f"{v:,.0f}" for v in top15_tw["成交量(張)"]],
+                    textposition="outside",
+                )
+            )
+            fig_vtw.update_layout(title="台股前 15 大成交量長條圖 (張)｜紅漲綠跌", height=360, margin=dict(t=45, b=20))
+            st.plotly_chart(fig_vtw, use_container_width=True)
+
+            vc1, vc2 = st.columns([3, 1])
+            with vc1:
+                sel_vtw = st.selectbox(
+                    "從前 50 大選擇標的看 K 線",
+                    options=top50_tw["代號"].tolist(),
+                    format_func=lambda s: f"{s} - {top50_tw.loc[top50_tw['代號'] == s, '名稱'].iloc[0]}",
+                    key="vol_pick_tw",
+                )
+            with vc2:
+                st.write("")
+                st.write("")
+                if st.button("📈 看 K 線", key="vol_btn_tw", use_container_width=True):
+                    jump_to_chart(sel_vtw, "TW")
+                    st.rerun()
+
+            st.dataframe(top50_tw, use_container_width=True)
+
+    with vol_us_tab:
+        us_all = cached_us_market()
+        if us_all.empty:
+            st.warning("暫無美股成交量資料。")
+        else:
+            top50_us = us_all.sort_values("成交量(百萬股)", ascending=False).head(50).reset_index(drop=True)
+            top50_us.index = top50_us.index + 1
+
+            top15_us = top50_us.head(15)
+            bar_colors_us = ["#ef4444" if x >= 0 else "#22c55e" for x in top15_us["漲跌幅(%)"]]
+            fig_vus = go.Figure(
+                go.Bar(
+                    x=top15_us["代號"],
+                    y=top15_us["成交量(百萬股)"],
+                    marker_color=bar_colors_us,
+                    text=[f"{v:,.2f}M" for v in top15_us["成交量(百萬股)"]],
+                    textposition="outside",
+                )
+            )
+            fig_vus.update_layout(title="美股前 15 大成交量長條圖 (百萬股)", height=360, margin=dict(t=45, b=20))
+            st.plotly_chart(fig_vus, use_container_width=True)
+
+            uc1, uc2 = st.columns([3, 1])
+            with uc1:
+                sel_vus = st.selectbox("從美股前 50 大選擇標的看 K 線", options=top50_us["代號"].tolist(), key="vol_pick_us")
+            with uc2:
+                st.write("")
+                st.write("")
+                if st.button("📈 看 K 線", key="vol_btn_us", use_container_width=True):
+                    jump_to_chart(sel_vus, "US")
+                    st.rerun()
+
+            st.dataframe(top50_us, use_container_width=True)
+
+
+# ==============================================================================
+# 分頁 5：🪙 加密貨幣（USD/TWD 雙報價 + 自訂幣種 + 3秒即時跳動更新）
+# ==============================================================================
+elif active_tab == "🪙 加密貨幣":
+    st.subheader("🪙 加密貨幣即時追蹤（USD / TWD 雙報價）")
+
+    cc1, cc2, cc3 = st.columns([2, 1, 1])
+    with cc1:
+        new_coin = st.text_input("新增追蹤幣種（如 NEAR、APT、PEPE，按 Enter 新增）", key="add_coin_input")
+        if new_coin.strip():
+            c_up = new_coin.strip().upper().replace("-USD", "").replace("USDT", "")
+            if c_up and c_up not in st.session_state["custom_cryptos"]:
+                st.session_state["custom_cryptos"].append(c_up)
+                st.rerun()
+    with cc2:
+        auto_refresh = st.toggle("⚡ 開啟 3 秒即時跳動更新", value=False)
+    with cc3:
+        pick_coin = st.selectbox("選擇幣種看技術線圖", st.session_state["custom_cryptos"], key="crypto_pick")
+        if st.button("📈 切換全套技術看盤", key="crypto_jump_btn", use_container_width=True):
+            jump_to_chart(pick_coin, "CRYPTO")
+            st.rerun()
+
+    crypto_df = fetch_crypto_quotes(st.session_state["custom_cryptos"], usd_twd)
+    if crypto_df.empty:
+        st.warning("目前無法連線取得加密貨幣報價，請稍後重試。")
+    else:
+        st.dataframe(crypto_df, use_container_width=True, hide_index=True)
+
+    if auto_refresh:
+        time.sleep(3)
+        st.rerun()

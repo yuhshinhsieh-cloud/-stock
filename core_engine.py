@@ -1,1180 +1,870 @@
+"""
+core_engine.py
+台美股＋加密貨幣投資組合管理、即時行情掃描與技術分析核心引擎
+"""
+
+from __future__ import annotations
+
 import base64
 import io
 import json
-import math
 import os
 import re
-import time
-from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from typing import Any
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import requests
-import streamlit as st
-import yfinance as yf
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
+
+LEDGER_FILE = "yuanta_portfolio_ledger.json"
+
+DEFAULT_CRYPTO_SYMBOLS = [
+    "BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "ADA",
+    "AVAX", "LINK", "SUI", "TON", "DOT", "LTC", "BCH"
+]
+
+POPULAR_US_UNIVERSE = [
+    "NVDA", "TSLA", "AAPL", "AMD", "PLTR", "AMZN", "MSFT", "META", "GOOGL", "GOOG",
+    "AVGO", "NFLX", "SMCI", "ARM", "INTC", "MU", "QCOM", "TSM", "SOFI", "RIVN",
+    "NIO", "LCID", "MARA", "RIOT", "COIN", "MSTR", "HOOD", "SNAP", "UBER", "SHOP",
+    "BA", "F", "GM", "DIS", "PYPL", "SQ", "CRM", "ORCL", "CSCO", "IBM",
+    "JPM", "BAC", "WFC", "C", "GS", "XOM", "CVX", "OXY", "PFE", "MRNA",
+    "WMT", "COST", "TGT", "KO", "PEP", "MCD", "SBUX", "NKE", "BABA", "PDD"
+]
 
 
-def get_secret(key: str, default: str = "") -> str:
-    """安全讀取 Streamlit Cloud Secrets 或環境變數"""
+# ==============================================================================
+# 1. 庫存帳本讀寫、元大 CSV 解析與 GitHub 雲端同步
+# ==============================================================================
+
+def _normalize_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    symbol = str(rec.get("symbol", "")).strip().upper()
+    name = str(rec.get("name", symbol)).strip()
+    market = str(rec.get("market", "")).strip().upper()
+    currency = str(rec.get("currency", "")).strip().upper()
+
+    if not market:
+        if symbol.endswith(".TW") or symbol.endswith(".TWO") or re.match(r"^\d{4,6}[A-Z]?$", symbol):
+            market = "TW"
+        elif symbol in DEFAULT_CRYPTO_SYMBOLS or symbol.endswith("-USD"):
+            market = "CRYPTO"
+        else:
+            market = "US"
+
+    if not currency:
+        currency = "TWD" if market == "TW" else "USD"
+
     try:
-        if key in st.secrets:
-            val = st.secrets[key]
-            return str(val).strip() if val is not None else default
+        shares = float(rec.get("shares", 0) or 0)
+    except (ValueError, TypeError):
+        shares = 0.0
+
+    try:
+        avg_cost = float(rec.get("avg_cost", 0) or 0)
+    except (ValueError, TypeError):
+        avg_cost = 0.0
+
+    category = str(rec.get("category", "")).strip()
+    if not category:
+        if market == "TW":
+            category = "主動式ETF" if symbol.startswith("009") and symbol.endswith("A") else "上市/上櫃"
+        elif market == "CRYPTO":
+            category = "加密貨幣"
+        else:
+            category = "美股複委託"
+
+    return {
+        "symbol": symbol,
+        "name": name or symbol,
+        "market": market,
+        "category": category,
+        "shares": shares,
+        "avg_cost": avg_cost,
+        "currency": currency,
+        "updated_at": str(rec.get("updated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    }
+
+
+def load_ledger(filepath: str = LEDGER_FILE) -> List[Dict[str, Any]]:
+    if not os.path.exists(filepath):
+        return []
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and "holdings" in raw:
+            raw = raw["holdings"]
+        if not isinstance(raw, list):
+            return []
+        return [_normalize_record(item) for item in raw if item.get("symbol")]
+    except Exception:
+        return []
+
+
+def save_ledger(
+    records: List[Dict[str, Any]],
+    filepath: str = LEDGER_FILE,
+    github_token: Optional[str] = None,
+    github_repo: str = "yuhshinhsieh-cloud/-stock",
+) -> Tuple[bool, str]:
+    normalized = [_normalize_record(r) for r in records if r.get("symbol")]
+    try:
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(normalized, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return False, f"本機寫入失敗: {e}"
+
+    if github_token:
+        ok, msg = sync_to_github(normalized, token=github_token, repo=github_repo, path=os.path.basename(filepath))
+        return True, f"已儲存本機檔案（{msg}）"
+
+    return True, "已自動儲存至本機帳本"
+
+
+def sync_to_github(
+    records: List[Dict[str, Any]],
+    token: str,
+    repo: str = "yuhshinhsieh-cloud/-stock",
+    path: str = LEDGER_FILE,
+) -> Tuple[bool, str]:
+    if not token or not repo:
+        return False, "未設定 GitHub Token"
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        sha = None
+        get_resp = requests.get(url, headers=headers, timeout=8)
+        if get_resp.status_code == 200:
+            sha = get_resp.json().get("sha")
+
+        content_str = json.dumps(records, ensure_ascii=False, indent=2)
+        b64_content = base64.b64encode(content_str.encode("utf-8")).decode("utf-8")
+        payload: Dict[str, Any] = {
+            "message": f"Auto-sync portfolio ledger ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
+            "content": b64_content,
+        }
+        if sha:
+            payload["sha"] = sha
+
+        put_resp = requests.put(url, headers=headers, json=payload, timeout=10)
+        if put_resp.status_code in (200, 201):
+            return True, "GitHub 雲端同步成功"
+        return False, f"GitHub 同步回應 {put_resp.status_code}"
+    except Exception as e:
+        return False, f"GitHub 連線異常: {e}"
+
+
+def parse_uploaded_portfolio_file(file_bytes: bytes, filename: str) -> List[Dict[str, Any]]:
+    fname = filename.lower()
+    if fname.endswith(".json"):
+        text = file_bytes.decode("utf-8-sig", errors="replace")
+        raw = json.loads(text)
+        if isinstance(raw, dict) and "holdings" in raw:
+            raw = raw["holdings"]
+        if not isinstance(raw, list):
+            return []
+        return [_normalize_record(x) for x in raw if x.get("symbol")]
+
+    # CSV parsing (支援元大證券匯出檔 Big5 / CP950 / UTF-8-SIG)
+    df = None
+    for enc in ("utf-8-sig", "cp950", "big5", "utf-8"):
+        try:
+            text = file_bytes.decode(enc)
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            header_idx = 0
+            for idx, ln in enumerate(lines[:15]):
+                if any(k in ln for k in ("代號", "股號", "Symbol", "symbol", "商品")):
+                    header_idx = idx
+                    break
+            df = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])))
+            if len(df.columns) >= 2:
+                break
+        except Exception:
+            df = None
+
+    if df is None or df.empty:
+        return []
+
+    df.columns = [str(c).strip() for c in df.columns]
+
+    def _find_col(candidates: List[str]) -> Optional[str]:
+        for cand in candidates:
+            for col in df.columns:
+                if cand.lower() in col.lower():
+                    return col
+        return None
+
+    col_sym = _find_col(["股票代號", "商品代號", "證券代號", "代號", "股號", "Symbol", "Ticker"])
+    col_name = _find_col(["股票名稱", "商品名稱", "證券名稱", "名稱", "股名", "Name"])
+    col_shares = _find_col(["庫存股數", "即時庫存", "股數", "餘額", "持有數量", "數量", "Shares", "Qty"])
+    col_cost = _find_col(["成本均價", "成交均價", "平均成本", "買進均價", "均價", "成本", "Avg", "Cost"])
+    col_curr = _find_col(["幣別", "交易幣別", "Currency"])
+
+    if not col_sym or not col_shares:
+        return []
+
+    def _clean_num(val: Any) -> float:
+        if pd.isna(val):
+            return 0.0
+        s = re.sub(r"[^0-9.\-]", "", str(val))
+        try:
+            return float(s) if s else 0.0
+        except ValueError:
+            return 0.0
+
+    parsed: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        sym_raw = str(row.get(col_sym, "")).strip()
+        if not sym_raw or sym_raw.lower() in ("nan", "合計", "總計", "小計"):
+            continue
+        sym_clean = sym_raw.replace("=", "").replace('"', "").strip().upper()
+        shares = _clean_num(row.get(col_shares, 0))
+        if shares <= 0:
+            continue
+        cost = _clean_num(row.get(col_cost, 0)) if col_cost else 0.0
+        name = str(row.get(col_name, sym_clean)).strip() if col_name else sym_clean
+        if name.lower() == "nan" or not name:
+            name = sym_clean
+        curr = str(row.get(col_curr, "")).strip().upper() if col_curr else ""
+        if curr in ("台幣", "新台幣", "NTD"):
+            curr = "TWD"
+        elif curr in ("美金", "美元"):
+            curr = "USD"
+
+        parsed.append(_normalize_record({
+            "symbol": sym_clean,
+            "name": name,
+            "shares": shares,
+            "avg_cost": cost,
+            "currency": curr,
+        }))
+    return parsed
+
+
+# ==============================================================================
+# 2. 即時匯率與多市場行情資料擷取
+# ==============================================================================
+
+def _fetch_yahoo_chart_rest(ticker: str, interval: str = "1d", period: str = "6mo") -> pd.DataFrame:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    params = {"interval": interval, "range": period}
+    r = requests.get(url, params=params, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    if r.status_code != 200:
+        return pd.DataFrame()
+    res = r.json().get("chart", {}).get("result")
+    if not res:
+        return pd.DataFrame()
+    item = res[0]
+    ts = item.get("timestamp") or []
+    quote = (item.get("indicators", {}).get("quote") or [{}])[0]
+    if not ts or not quote.get("close"):
+        return pd.DataFrame()
+    df = pd.DataFrame({
+        "Open": quote.get("open"),
+        "High": quote.get("high"),
+        "Low": quote.get("low"),
+        "Close": quote.get("close"),
+        "Volume": quote.get("volume"),
+    }, index=pd.to_datetime(ts, unit="s"))
+    df.dropna(subset=["Close"], inplace=True)
+    df["Volume"] = df["Volume"].fillna(0)
+    return df
+
+
+def get_usd_twd_rate() -> float:
+    try:
+        if yf is not None:
+            hist = yf.Ticker("TWD=X").history(period="5d")
+            if not hist.empty:
+                val = float(hist["Close"].dropna().iloc[-1])
+                if 25.0 <= val <= 40.0:
+                    return round(val, 4)
+        hist_rest = _fetch_yahoo_chart_rest("TWD=X", interval="1d", period="5d")
+        if not hist_rest.empty:
+            val = float(hist_rest["Close"].dropna().iloc[-1])
+            if 25.0 <= val <= 40.0:
+                return round(val, 4)
     except Exception:
         pass
-    return os.environ.get(key, default).strip()
+    return 32.50
 
 
-def _clean_json(obj: Any) -> Any:
-    """遞迴將 numpy / pandas / NaN / tuple 轉為純 Python JSON 安全型別，避免 Gemini AFC 序列化錯誤"""
-    if obj is None:
-        return None
-    if isinstance(obj, (bool, int, str)):
-        return obj
-    if isinstance(obj, float):
-        if math.isnan(obj) or math.isinf(obj):
-            return None
-        return round(obj, 4)
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        v = float(obj)
-        return None if (math.isnan(v) or math.isinf(v)) else round(v, 4)
-    if isinstance(obj, (np.bool_,)):
-        return bool(obj)
-    if isinstance(obj, dict):
-        return {str(k): _clean_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
-        return [_clean_json(v) for v in obj]
-    return str(obj)
+def resolve_yf_ticker(symbol: str, market: str = "AUTO") -> str:
+    s = symbol.strip().upper()
+    m = market.strip().upper()
+    if m == "CRYPTO" or s in DEFAULT_CRYPTO_SYMBOLS:
+        return s if s.endswith("-USD") else f"{s}-USD"
+    if m == "TW" or re.match(r"^\d{4,6}[A-Z]?$", s):
+        if s.endswith(".TW") or s.endswith(".TWO"):
+            return s
+        return f"{s}.TW"
+    return s
 
 
-# 常見台股上市/上櫃權值股、高股息與主動式 ETF 中文名稱對照表
-TW_STOCK_NAMES: dict[str, str] = {
-    "2330": "台積電", "2317": "鴻海", "2454": "聯發科", "2308": "台達電",
-    "2382": "廣達", "2881": "富邦金", "2882": "國泰金", "2891": "中信金",
-    "2886": "兆豐金", "2884": "玉山金", "2892": "第一金", "5880": "合庫金",
-    "2885": "元大金", "2880": "華南金", "2883": "凱基金", "2887": "台新金",
-    "2303": "聯電", "3711": "日月光投控", "2412": "中華電", "3008": "大立光",
-    "3045": "台灣大", "4904": "遠傳", "1301": "台塑", "1303": "南亞",
-    "1326": "台化", "6505": "台塑化", "2002": "中鋼", "1216": "統一",
-    "2912": "統一超", "2603": "長榮", "2609": "陽明", "2615": "萬海",
-    "2618": "長榮航", "2610": "華航", "3231": "緯創", "6669": "緯穎",
-    "2357": "華碩", "2324": "仁寶", "2356": "英業達", "2376": "技嘉",
-    "2377": "微星", "3017": "奇鋐", "3324": "雙鴻", "2301": "光寶科",
-    "2379": "瑞昱", "3034": "聯詠", "2345": "智邦", "2368": "金像電",
-    "3037": "欣興", "3189": "景碩", "8046": "南電", "1513": "中興電",
-    "1519": "華城", "1503": "士電", "1504": "東元", "2383": "台光電",
-    "6488": "環球晶", "5483": "中美晶", "8069": "元太", "3293": "鈊象",
-    "5347": "世界", "5274": "信驊", "3529": "力旺", "6510": "精測",
-    "0050": "元大台灣50", "0056": "元大高股息", "00878": "國泰永續高股息",
-    "00919": "群益台灣精選高息", "00929": "復華台灣科技優息",
-    "006208": "富邦台50", "00713": "元大台灣高息低波",
-    "00940": "元大台灣價值高息", "00939": "統一台灣高息動能",
-    "00915": "凱基優選高股息30", "00918": "大華優利高填息30",
-    "00850": "元大臺灣ESG永續", "00692": "富邦公司治理",
-    "00881": "國泰台灣科技龍頭", "00891": "中信關鍵半導體",
-    "00892": "富邦台灣半導體", "00757": "統一FANG+",
-    "00830": "國泰費城半導體", "00662": "富邦NASDAQ",
-    "00646": "元大S&P500", "00631L": "元大台灣50正2",
-    "00632R": "元大台灣50反1", "00679B": "元大美債20年",
-    "00687B": "國泰20年美債", "00720B": "元大投資級公司債",
-    "00751B": "元大AAA至A公司債", "00937B": "群益ESG投等債20+",
-    # 台灣主動式 ETF (00400A ~ 00409A / 00980A ~ 00989A)
-    "00400A": "主動式台股ETF (00400A)",
-    "00401A": "主動式台股ETF (00401A)",
-    "00402A": "主動式台股ETF (00402A)",
-    "00403A": "主動式台股ETF (00403A)",
-    "00404A": "主動式台股ETF (00404A)",
-    "00405A": "主動式台股ETF (00405A)",
-    "00980A": "主動野村臺灣優選",
-    "00981A": "主動統一台股增長",
-    "00982A": "主動群益台灣強棒",
-    "00983A": "主動中信ARK創新",
-    "00984A": "主動安聯台灣高息",
-    "00985A": "主動野村台灣50",
-}
+def fetch_ohlcv(symbol: str, market: str = "AUTO", interval: str = "1d", period: str = "6mo") -> pd.DataFrame:
+    s = symbol.strip().upper()
+    m = market.strip().upper()
 
-US_STOCK_NAMES: dict[str, str] = {
-    "NVDA": "NVIDIA 輝達", "AAPL": "Apple 蘋果", "MSFT": "Microsoft 微軟",
-    "GOOGL": "Alphabet (Google)", "GOOG": "Alphabet (Google)",
-    "AMZN": "Amazon 亞馬遜", "META": "Meta 臉書", "TSLA": "Tesla 特斯拉",
-    "TSM": "台積電 ADR", "AVGO": "Broadcom 博通", "AMD": "AMD 超微",
-    "INTC": "Intel 英特爾", "QCOM": "Qualcomm 高通", "ARM": "Arm 安謀",
-    "SMCI": "Super Micro 美超微", "MU": "Micron 美光", "ASML": "ASML 艾司摩爾",
-    "VOO": "Vanguard S&P 500 ETF", "SPY": "SPDR S&P 500 ETF",
-    "QQQ": "Invesco QQQ (納指100)", "VTI": "Vanguard 美股全市場",
-    "SOXX": "iShares 半導體 ETF", "SMH": "VanEck 半導體 ETF",
-    "TLT": "iShares 20年美債 ETF", "BRK.B": "波克夏海瑟威 B",
-    "PL": "Planet Labs", "CRWV": "CoreWeave", "ONDS": "Ondas Holdings", "SPCX": "SPAC and New Issue ETF",
-}
+    # Intraday intervals have shorter max periods in yfinance
+    if interval in ("1m", "2m", "5m", "15m", "30m"):
+        if period not in ("1d", "5d", "7d", "1mo"):
+            period = "5d"
+    elif interval == "60m":
+        if period not in ("5d", "1mo", "3mo", "6mo"):
+            period = "1mo"
 
-CRYPTO_NAMES: dict[str, str] = {
-    "BTC": "Bitcoin 比特幣",
-    "ETH": "Ethereum 以太幣",
-    "SOL": "Solana",
-    "XRP": "Ripple 瑞波幣",
-    "DOGE": "Dogecoin 狗狗幣",
-    "BNB": "BNB 幣安幣",
-    "ADA": "Cardano 艾達幣",
-    "AVAX": "Avalanche 雪崩幣",
-    "LINK": "Chainlink",
-    "DOT": "Polkadot 波卡幣",
-    "LTC": "Litecoin 萊特幣",
-    "SUI": "Sui",
-    "TON": "Toncoin",
-}
-
-
-def normalize_symbol(symbol: str) -> str:
-    sym = symbol.strip().upper().replace(".TW", "").replace(".TWO", "")
-    if sym.endswith("-USD"):
-        sym = sym[:-4]
-    elif sym.endswith("USDT") and len(sym) > 4:
-        sym = sym[:-4]
-    return sym
-
-
-def detect_market(symbol: str) -> str:
-    """自動判斷台股 (TW，含 00403A 等主動式 ETF)、加密貨幣 (CRYPTO) 或美股 (US)"""
-    raw = symbol.strip().upper()
-    sym = normalize_symbol(raw)
-    if raw.endswith("-USD") or raw.endswith("USDT") or sym in CRYPTO_NAMES:
-        return "CRYPTO"
-    if re.match(r"^\d{4,6}[A-Z]?$", sym):
-        return "TW"
-    return "US"
-
-
-@dataclass
-class RiskConfig:
-    tw_max_order_amount: float = 500000.0
-    tw_max_order_qty: float = 20.0
-    tw_allowed_symbols: tuple = (
-        "2330", "2317", "2454", "2881", "2882",
-        "0050", "0056", "00878", "00919", "006208", "00679B", "00687B",
-        "00400A", "00401A", "00402A", "00403A", "00404A", "00980A", "00981A", "00982A",
-    )
-    us_max_order_amount: float = 15000.0
-    us_max_order_qty: float = 100.0
-    us_allowed_symbols: tuple = (
-        "NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "TSM", "VOO", "QQQ", "SPY", "BTC", "ETH",
-        "PL", "CRWV", "ONDS", "SPCX",
-    )
-    max_price_deviation: float = 0.05
-
-
-class RiskGuard:
-    def __init__(self, config: RiskConfig | None = None):
-        self.config = config or RiskConfig()
-
-    def check_order(
-        self,
-        symbol: str,
-        market: str,
-        action: str,
-        price: float,
-        quantity: float,
-        market_price: float | None,
-    ) -> tuple[bool, str]:
-        sym = normalize_symbol(symbol)
-        if price <= 0 or quantity <= 0:
-            return False, "委託價格與數量必須大於 0。"
-
-        if market == "TW":
-            order_amount = price * quantity * 1000.0
-            if self.config.tw_allowed_symbols and sym not in self.config.tw_allowed_symbols:
-                return False, f"台股代號 {sym} 不在目前風控白名單內（可至「⚙️ 設定」分頁新增白名單）。"
-            if quantity > self.config.tw_max_order_qty:
-                return False, f"台股單筆委託 {quantity} 張超過上限（{self.config.tw_max_order_qty} 張）。"
-            if order_amount > self.config.tw_max_order_amount:
-                return False, f"台股單筆金額 ${order_amount:,.0f} TWD 超過上限（${self.config.tw_max_order_amount:,.0f} TWD）。"
+    candidates = []
+    if m == "TW" or (m == "AUTO" and re.match(r"^\d{4,6}[A-Z]?$", s)):
+        base = s.replace(".TW", "").replace(".TWO", "")
+        if s.endswith(".TWO"):
+            candidates = [f"{base}.TWO", f"{base}.TW"]
         else:
-            order_amount = price * quantity
-            if self.config.us_allowed_symbols and sym not in self.config.us_allowed_symbols:
-                return False, f"代號 {sym} 不在目前風控白名單內（可至「⚙️ 設定」分頁新增白名單）。"
-            if quantity > self.config.us_max_order_qty:
-                return False, f"單筆委託 {quantity} 單位超過上限（{self.config.us_max_order_qty}）。"
-            if order_amount > self.config.us_max_order_amount:
-                return False, f"單筆金額 ${order_amount:,.2f} USD 超過上限（${self.config.us_max_order_amount:,.2f} USD）。"
+            candidates = [f"{base}.TW", f"{base}.TWO"]
+    else:
+        candidates = [resolve_yf_ticker(s, m)]
 
-        if market_price and market_price > 0:
-            dev = abs(price - market_price) / market_price
-            if dev > self.config.max_price_deviation:
-                return (
-                    False,
-                    f"委託價 {price} 偏離目前市價 {market_price} 達 {dev*100:.1f}%，超過安全上限 {self.config.max_price_deviation*100:.0f}%。",
-                )
-        return True, "OK"
+    for ticker in candidates:
+        try:
+            df = pd.DataFrame()
+            if yf is not None:
+                df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
+            if df is None or df.empty:
+                df = _fetch_yahoo_chart_rest(ticker, interval=interval, period=period)
+            if df is not None and not df.empty and len(df) >= 2:
+                df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+                df.dropna(subset=["Close"], inplace=True)
+                if df.index.tz is not None:
+                    df.index = df.index.tz_localize(None)
+                return df
+        except Exception:
+            continue
+    return pd.DataFrame()
 
 
-class PortfolioManager:
-    def __init__(self, ledger_path: str = "yuanta_portfolio_ledger.json"):
-        self.ledger_path = Path(ledger_path)
-        self._bootstrap_ledger()
+def fetch_quote_batch(records: List[Dict[str, Any]], usd_twd: float) -> pd.DataFrame:
+    rows = []
+    for rec in records:
+        sym = rec["symbol"]
+        mkt = rec.get("market", "US")
+        yf_sym = resolve_yf_ticker(sym, mkt)
+        price = 0.0
+        prev_close = 0.0
 
-    def _bootstrap_ledger(self) -> None:
-        """啟動時若本地無帳本或為空，依序嘗試從 Streamlit Secrets / GitHub Repo 自動還原，避免重啟資料丟失"""
-        cur = self._read_local_file()
-        if cur and cur.get("holdings"):
-            return
+        df = fetch_ohlcv(sym, mkt, interval="1d", period="5d")
+        if not df.empty:
+            price = float(df["Close"].iloc[-1])
+            prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else price
+        else:
+            price = float(rec.get("avg_cost", 0.0))
+            prev_close = price
 
-        # 1. 嘗試從 Secrets 的 PORTFOLIO_BACKUP_JSON 還原
-        secret_backup = get_secret("PORTFOLIO_BACKUP_JSON")
-        if secret_backup:
+        shares = float(rec.get("shares", 0.0))
+        avg_cost = float(rec.get("avg_cost", 0.0))
+        currency = rec.get("currency", "TWD" if mkt == "TW" else "USD")
+
+        mkt_val_orig = price * shares
+        cost_val_orig = avg_cost * shares
+        pnl_orig = mkt_val_orig - cost_val_orig
+        pnl_pct = ((price - avg_cost) / avg_cost * 100.0) if avg_cost > 0 else 0.0
+        day_chg_pct = ((price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+
+        fx = 1.0 if currency == "TWD" else usd_twd
+        rows.append({
+            "代號": sym,
+            "名稱": rec.get("name", sym),
+            "市場": mkt,
+            "分類": rec.get("category", mkt),
+            "幣別": currency,
+            "股數": shares,
+            "成本均價": avg_cost,
+            "現價": round(price, 4 if currency == "USD" else 2),
+            "日漲跌(%)": round(day_chg_pct, 2),
+            "原幣市值": round(mkt_val_orig, 2),
+            "原幣損益": round(pnl_orig, 2),
+            "台幣市值(TWD)": round(mkt_val_orig * fx, 0),
+            "台幣損益(TWD)": round(pnl_orig * fx, 0),
+            "報酬率(%)": round(pnl_pct, 2),
+            "yf_ticker": yf_sym,
+        })
+    return pd.DataFrame(rows)
+
+
+def _safe_float(val: Any) -> float:
+    if val is None:
+        return 0.0
+    s = re.sub(r"[^0-9.\-]", "", str(val))
+    try:
+        return float(s) if s not in ("", "-", ".") else 0.0
+    except ValueError:
+        return 0.0
+
+
+def fetch_tw_market_all() -> pd.DataFrame:
+    """整合證交所(上市)與櫃買中心(上櫃)當日全部股票成交與漲跌資料"""
+    records: List[Dict[str, Any]] = []
+
+    # 1. 上市 TWSE
+    try:
+        r = requests.get(
+            "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL",
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if r.status_code == 200:
+            for item in r.json():
+                code = str(item.get("Code", "")).strip()
+                if not re.match(r"^\d{4,6}[A-Z]?$", code):
+                    continue
+                close_p = _safe_float(item.get("ClosingPrice"))
+                open_p = _safe_float(item.get("OpeningPrice"))
+                high_p = _safe_float(item.get("HighestPrice"))
+                low_p = _safe_float(item.get("LowestPrice"))
+                chg = _safe_float(item.get("Change"))
+                vol_shares = _safe_float(item.get("TradeVolume"))
+                if close_p <= 0 or vol_shares <= 0:
+                    continue
+                prev_c = close_p - chg if (close_p - chg) > 0 else close_p
+                chg_pct = (chg / prev_c * 100.0) if prev_c > 0 else 0.0
+                records.append({
+                    "代號": code,
+                    "名稱": str(item.get("Name", code)).strip(),
+                    "市場別": "上市",
+                    "成交價": close_p,
+                    "開盤": open_p if open_p > 0 else close_p,
+                    "最高": high_p if high_p > 0 else close_p,
+                    "最低": low_p if low_p > 0 else close_p,
+                    "昨收": round(prev_c, 2),
+                    "漲跌幅(%)": round(chg_pct, 2),
+                    "成交量(張)": round(vol_shares / 1000.0, 0),
+                })
+    except Exception:
+        pass
+
+    # 2. 上櫃 TPEx
+    try:
+        r2 = requests.get(
+            "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if r2.status_code == 200:
+            for item in r2.json():
+                code = str(item.get("SecuritiesCompanyCode", "")).strip()
+                if not re.match(r"^\d{4,6}[A-Z]?$", code):
+                    continue
+                close_p = _safe_float(item.get("Close"))
+                open_p = _safe_float(item.get("Open"))
+                high_p = _safe_float(item.get("High"))
+                low_p = _safe_float(item.get("Low"))
+                chg = _safe_float(item.get("Change"))
+                vol_shares = _safe_float(item.get("TradingShares"))
+                if close_p <= 0 or vol_shares <= 0:
+                    continue
+                prev_c = close_p - chg if (close_p - chg) > 0 else close_p
+                chg_pct = (chg / prev_c * 100.0) if prev_c > 0 else 0.0
+                records.append({
+                    "代號": code,
+                    "名稱": str(item.get("CompanyName", code)).strip(),
+                    "市場別": "上櫃",
+                    "成交價": close_p,
+                    "開盤": open_p if open_p > 0 else close_p,
+                    "最高": high_p if high_p > 0 else close_p,
+                    "最低": low_p if low_p > 0 else close_p,
+                    "昨收": round(prev_c, 2),
+                    "漲跌幅(%)": round(chg_pct, 2),
+                    "成交量(張)": round(vol_shares / 1000.0, 0),
+                })
+    except Exception:
+        pass
+
+    # Fallback if both open APIs are unreachable from cloud region
+    if not records:
+        fallback_tw = [
+            ("2330", "台積電", "上市"), ("2317", "鴻海", "上市"), ("2454", "聯發科", "上市"),
+            ("2303", "聯電", "上市"), ("2881", "富邦金", "上市"), ("2882", "國泰金", "上市"),
+            ("2603", "長榮", "上市"), ("2609", "陽明", "上市"), ("2615", "萬海", "上市"),
+            ("3231", "緯創", "上市"), ("2382", "廣達", "上市"), ("2356", "英業達", "上市"),
+            ("0050", "元大台灣50", "上市"), ("0056", "元大高股息", "上市"), ("00878", "國泰永續高股息", "上市"),
+            ("00919", "群益台灣精選高息", "上市"), ("00929", "復華台灣科技優息", "上市"),
+            ("8069", "元太", "上櫃"), ("3293", "鈊象", "上櫃"), ("6488", "環球晶", "上櫃"),
+        ]
+        tickers = [f"{c}.{'TW' if m == '上市' else 'TWO'}" for c, _, m in fallback_tw]
+        try:
+            data = yf.download(tickers, period="5d", group_by="ticker", progress=False, threads=True)
+            for code, name, mkt_type in fallback_tw:
+                tk = f"{code}.{'TW' if mkt_type == '上市' else 'TWO'}"
+                sub = data[tk] if isinstance(data.columns, pd.MultiIndex) and tk in data else pd.DataFrame()
+                sub = sub.dropna(subset=["Close"]) if not sub.empty else sub
+                if len(sub) >= 1:
+                    c_p = float(sub["Close"].iloc[-1])
+                    p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
+                    o_p = float(sub["Open"].iloc[-1])
+                    h_p = float(sub["High"].iloc[-1])
+                    l_p = float(sub["Low"].iloc[-1])
+                    v_s = float(sub["Volume"].iloc[-1])
+                    records.append({
+                        "代號": code,
+                        "名稱": name,
+                        "市場別": mkt_type,
+                        "成交價": round(c_p, 2),
+                        "開盤": round(o_p, 2),
+                        "最高": round(h_p, 2),
+                        "最低": round(l_p, 2),
+                        "昨收": round(p_c, 2),
+                        "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
+                        "成交量(張)": round(v_s / 1000.0, 0),
+                    })
+        except Exception:
+            pass
+
+    return pd.DataFrame(records)
+
+
+def fetch_us_market_all() -> pd.DataFrame:
+    """彙整美股 NASDAQ / NYSE 熱門與高成交量標的"""
+    records: List[Dict[str, Any]] = []
+    seen = set()
+
+    # 1. Yahoo Finance most_actives + day_gainers screener
+    for scr_id in ("most_actives", "day_gainers"):
+        try:
+            url = f"https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds={scr_id}&count=60"
+            r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                quotes = r.json().get("finance", {}).get("result", [{}])[0].get("quotes", [])
+                for q in quotes:
+                    sym = str(q.get("symbol", "")).strip().upper()
+                    if not sym or sym in seen or "." in sym or "^" in sym:
+                        continue
+                    c_p = float(q.get("regularMarketPrice") or 0)
+                    p_c = float(q.get("regularMarketPreviousClose") or c_p)
+                    o_p = float(q.get("regularMarketOpen") or c_p)
+                    h_p = float(q.get("regularMarketDayHigh") or c_p)
+                    l_p = float(q.get("regularMarketDayLow") or c_p)
+                    vol = float(q.get("regularMarketVolume") or 0)
+                    chg_pct = float(q.get("regularMarketChangePercent") or 0)
+                    if c_p <= 0 or vol <= 0:
+                        continue
+                    seen.add(sym)
+                    records.append({
+                        "代號": sym,
+                        "名稱": str(q.get("shortName") or q.get("longName") or sym),
+                        "交易所": str(q.get("fullExchangeName") or q.get("exchange") or "US"),
+                        "成交價": round(c_p, 2),
+                        "開盤": round(o_p, 2),
+                        "最高": round(h_p, 2),
+                        "最低": round(l_p, 2),
+                        "昨收": round(p_c, 2),
+                        "漲跌幅(%)": round(chg_pct, 2),
+                        "成交量(百萬股)": round(vol / 1_000_000.0, 2),
+                    })
+        except Exception:
+            pass
+
+    # 2. Supplement with POPULAR_US_UNIVERSE if needed
+    if len(records) < 50:
+        missing = [s for s in POPULAR_US_UNIVERSE if s not in seen][:55]
+        if missing:
             try:
-                parsed = json.loads(secret_backup)
-                if isinstance(parsed, dict) and parsed.get("holdings"):
-                    self._write_local_file(parsed)
-                    return
+                data = yf.download(missing, period="5d", group_by="ticker", progress=False, threads=True)
+                for sym in missing:
+                    sub = data[sym] if isinstance(data.columns, pd.MultiIndex) and sym in data else pd.DataFrame()
+                    sub = sub.dropna(subset=["Close"]) if not sub.empty else sub
+                    if len(sub) >= 1:
+                        c_p = float(sub["Close"].iloc[-1])
+                        p_c = float(sub["Close"].iloc[-2]) if len(sub) >= 2 else c_p
+                        o_p = float(sub["Open"].iloc[-1])
+                        h_p = float(sub["High"].iloc[-1])
+                        l_p = float(sub["Low"].iloc[-1])
+                        vol = float(sub["Volume"].iloc[-1])
+                        seen.add(sym)
+                        records.append({
+                            "代號": sym,
+                            "名稱": sym,
+                            "交易所": "NASDAQ/NYSE",
+                            "成交價": round(c_p, 2),
+                            "開盤": round(o_p, 2),
+                            "最高": round(h_p, 2),
+                            "最低": round(l_p, 2),
+                            "昨收": round(p_c, 2),
+                            "漲跌幅(%)": round((c_p - p_c) / p_c * 100.0 if p_c > 0 else 0.0, 2),
+                            "成交量(百萬股)": round(vol / 1_000_000.0, 2),
+                        })
             except Exception:
                 pass
 
-        # 2. 嘗試從 GitHub Repo 讀取最新備份檔
-        gh_data = self._pull_from_github()
-        if gh_data and gh_data.get("holdings"):
-            self._write_local_file(gh_data)
-            return
+    return pd.DataFrame(records)
 
-        if not self.ledger_path.exists():
-            self._write_local_file({"updated_at": "", "holdings": {}, "trade_history": []})
 
-    def _read_local_file(self) -> dict | None:
-        try:
-            if self.ledger_path.exists():
-                data = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and "holdings" in data:
-                    data.setdefault("trade_history", [])
-                    return data
-        except Exception:
-            pass
-        return None
+def fetch_crypto_quotes(symbols: List[str], usd_twd: float) -> pd.DataFrame:
+    clean_syms = []
+    for s in symbols:
+        c = s.strip().upper().replace("-USD", "").replace("USDT", "")
+        if c and c not in clean_syms:
+            clean_syms.append(c)
 
-    def _write_local_file(self, data: dict) -> None:
-        data["updated_at"] = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S")
-        self.ledger_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    binance_map: Dict[str, Dict[str, Any]] = {}
+    try:
+        r = requests.get("https://api.binance.com/api/v3/ticker/24hr", timeout=6)
+        if r.status_code == 200:
+            for item in r.json():
+                pair = item.get("symbol", "")
+                if pair.endswith("USDT"):
+                    base = pair[:-4]
+                    binance_map[base] = item
+    except Exception:
+        pass
 
-    def _pull_from_github(self) -> dict | None:
-        token = get_secret("GITHUB_TOKEN")
-        repo = get_secret("GITHUB_REPO", "yuhshinhsieh-cloud/-stock")
-        if not token or not repo:
-            return None
-        url = f"https://api.github.com/repos/{repo}/contents/yuanta_portfolio_ledger.json"
-        try:
-            resp = requests.get(
-                url,
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-                timeout=6,
-            )
-            if resp.status_code == 200:
-                content_b64 = resp.json().get("content", "")
-                raw_json = base64.b64decode(content_b64).decode("utf-8")
-                parsed = json.loads(raw_json)
-                if isinstance(parsed, dict) and "holdings" in parsed:
-                    parsed.setdefault("trade_history", [])
-                    return parsed
-        except Exception:
-            pass
-        return None
-
-    def _push_to_github(self, data: dict) -> tuple[bool, str]:
-        """若已設定 GITHUB_TOKEN，每次帳務異動自動同步回 GitHub 倉庫，重啟永不丟失"""
-        token = get_secret("GITHUB_TOKEN")
-        repo = get_secret("GITHUB_REPO", "yuhshinhsieh-cloud/-stock")
-        if not token or not repo:
-            return False, "未設定 GITHUB_TOKEN"
-        url = f"https://api.github.com/repos/{repo}/contents/yuanta_portfolio_ledger.json"
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-        try:
-            sha = None
-            get_resp = requests.get(url, headers=headers, timeout=6)
-            if get_resp.status_code == 200:
-                sha = get_resp.json().get("sha")
-            payload = {
-                "message": f"Auto backup portfolio ledger ({data.get('updated_at', '')})",
-                "content": base64.b64encode(
-                    json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-                ).decode("ascii"),
-            }
-            if sha:
-                payload["sha"] = sha
-            put_resp = requests.put(url, headers=headers, json=payload, timeout=8)
-            if put_resp.status_code in (200, 201):
-                return True, "已同步備份至 GitHub"
-            return False, f"GitHub 同步失敗 ({put_resp.status_code})"
-        except Exception as e:
-            return False, f"GitHub 連線異常: {e}"
-
-    def load_raw_ledger(self) -> dict:
-        data = self._read_local_file()
-        if data is not None:
-            # 自動修正歷史誤判的台股代號市場別（例如 00403A）
-            changed = False
-            for sym, info in data.get("holdings", {}).items():
-                true_mkt = detect_market(sym)
-                if true_mkt == "TW" and info.get("market") != "TW":
-                    info["market"] = "TW"
-                    changed = True
-            if changed:
-                self._write_local_file(data)
-            return data
-        return {"updated_at": "", "holdings": {}, "trade_history": []}
-
-    def save_raw_ledger(self, data: dict) -> tuple[bool, str]:
-        self._write_local_file(data)
-        return self._push_to_github(data)
-
-    def upsert_holding_direct(
-        self, symbol: str, quantity: float, avg_cost: float, market: str | None = None
-    ) -> dict:
-        """直接新增或修改單筆持股（或數量填 0 刪除），並自動同步雲端備份"""
-        sym = normalize_symbol(symbol)
-        if not sym:
-            return {"status": "error", "message": "請輸入有效的股票或 ETF 代號"}
-        mkt = market if market in ("TW", "US", "CRYPTO") else detect_market(sym)
-        ledger = self.load_raw_ledger()
-        holdings = ledger["holdings"]
-
-        if quantity <= 0:
-            removed = holdings.pop(sym, None)
-            gh_ok, gh_msg = self.save_raw_ledger(ledger)
-            return {
-                "status": "deleted" if removed else "not_found",
-                "symbol": sym,
-                "cloud_sync": gh_msg if gh_ok else "本地已更新（建議於設定頁複製備份碼）",
-            }
-
-        if avg_cost <= 0:
-            return {"status": "error", "message": "成本均價必須大於 0"}
-
-        holdings[sym] = {
-            "market": mkt,
-            "quantity": round(float(quantity), 6),
-            "avg_cost": round(float(avg_cost), 4),
-        }
-        ledger["trade_history"].append(
-            {
-                "time": datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"),
-                "symbol": sym,
-                "market": mkt,
-                "action": "Set",
-                "price": round(float(avg_cost), 4),
-                "quantity": round(float(quantity), 6),
-                "fee": 0.0,
-            }
-        )
-        gh_ok, gh_msg = self.save_raw_ledger(ledger)
-        return {
-            "status": "saved",
-            "symbol": sym,
-            "market": mkt,
-            "quantity": holdings[sym]["quantity"],
-            "avg_cost": holdings[sym]["avg_cost"],
-            "cloud_sync": gh_msg if gh_ok else "本地已儲存（建議於設定頁複製備份碼以防重啟遺失）",
-        }
-
-    def record_trade(
-        self, symbol: str, action: str, price: float, quantity: float, fee: float = 0.0
-    ) -> dict:
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        act = action.strip().capitalize()
-        if act not in ("Buy", "Sell"):
-            return {"status": "error", "message": "交易方向必須為 Buy 或 Sell"}
-        if price <= 0 or quantity <= 0:
-            return {"status": "error", "message": "價格與數量必須大於 0"}
-
-        ledger = self.load_raw_ledger()
-        holdings = ledger["holdings"]
-        cur = holdings.get(sym, {"market": market, "quantity": 0.0, "avg_cost": 0.0})
-        old_qty = float(cur.get("quantity", 0.0))
-        old_cost = float(cur.get("avg_cost", 0.0))
-
-        unit_multiplier = 1000.0 if market == "TW" else 1.0
-        fee_per_unit = (fee / (quantity * unit_multiplier)) if quantity > 0 else 0.0
-
-        if act == "Buy":
-            new_qty = old_qty + quantity
-            effective_buy_price = price + fee_per_unit
-            new_avg = ((old_qty * old_cost) + (quantity * effective_buy_price)) / new_qty if new_qty > 0 else 0.0
-            holdings[sym] = {
-                "market": market,
-                "quantity": round(new_qty, 6),
-                "avg_cost": round(new_avg, 4),
-            }
+    rows = []
+    for sym in clean_syms:
+        if sym in binance_map:
+            it = binance_map[sym]
+            price_usd = float(it.get("lastPrice", 0))
+            chg_pct = float(it.get("priceChangePercent", 0))
+            high_24 = float(it.get("highPrice", price_usd))
+            low_24 = float(it.get("lowPrice", price_usd))
+            vol_usdt = float(it.get("quoteVolume", 0))
         else:
-            if quantity > old_qty + 1e-6:
-                return {"status": "error", "message": f"賣出數量 ({quantity}) 超過目前庫存 ({old_qty})"}
-            new_qty = round(old_qty - quantity, 6)
-            if new_qty <= 1e-6:
-                holdings.pop(sym, None)
-            else:
-                holdings[sym] = {
-                    "market": market,
-                    "quantity": new_qty,
-                    "avg_cost": round(old_cost, 4),
-                }
-
-        ledger["trade_history"].append(
-            {
-                "time": datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"),
-                "symbol": sym,
-                "market": market,
-                "action": act,
-                "price": price,
-                "quantity": quantity,
-                "fee": fee,
-            }
-        )
-        gh_ok, gh_msg = self.save_raw_ledger(ledger)
-        return {
-            "status": "updated",
-            "symbol": sym,
-            "market": market,
-            "action": act,
-            "remaining_quantity": holdings.get(sym, {}).get("quantity", 0.0),
-            "avg_cost": holdings.get(sym, {}).get("avg_cost", 0.0),
-            "cloud_sync": gh_msg if gh_ok else "本地已更新",
-        }
-
-    def import_from_csv(self, file_bytes: bytes, dry_run: bool = False) -> dict:
-        text = None
-        for enc in ("utf-8-sig", "cp950", "big5", "utf-8"):
-            try:
-                text = file_bytes.decode(enc)
-                break
-            except Exception:
-                continue
-        if text is None:
-            return {"status": "error", "message": "無法辨識 CSV 編碼，請儲存為 UTF-8 或 Big5 格式。"}
-
-        lines = [line for line in text.splitlines() if line.strip()]
-        header_idx = 0
-        for idx, line in enumerate(lines[:10]):
-            if any(k in line for k in ("代號", "代碼", "Symbol", "Ticker", "股號")):
-                header_idx = idx
-                break
-
-        try:
-            df = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])))
-        except Exception as e:
-            return {"status": "error", "message": f"CSV 解析失敗：{e}"}
-
-        cols = {str(c).strip(): c for c in df.columns}
-        sym_col = next((c for k, c in cols.items() if any(w in k for w in ("代號", "代碼", "股號", "Symbol", "Ticker"))), None)
-        qty_col = next((c for k, c in cols.items() if any(w in k for w in ("股數", "張數", "庫存", "數量", "Qty", "Shares", "Quantity"))), None)
-        cost_col = next((c for k, c in cols.items() if any(w in k for w in ("均價", "成本", "買進價", "Avg", "Cost", "Price"))), None)
-
-        if not sym_col or not qty_col or not cost_col:
-            return {
-                "status": "error",
-                "message": f"找不到必要欄位（需包含代號、數量、成本均價），目前偵測欄位：{list(df.columns)}",
-            }
-
-        parsed_holdings: dict[str, dict] = {}
-        qty_header_name = str(qty_col)
-        is_share_unit = "股" in qty_header_name and "張" not in qty_header_name
-
-        for _, row in df.iterrows():
-            raw_sym = str(row.get(sym_col, "")).strip().replace('="', "").replace('"', "").upper()
-            if not raw_sym or raw_sym in ("NAN", "NONE", "合計", "總計"):
-                continue
-            sym = normalize_symbol(raw_sym)
-            market = detect_market(sym)
-            try:
-                raw_q = float(str(row.get(qty_col, "0")).replace(",", "").strip())
-                raw_c = float(str(row.get(cost_col, "0")).replace(",", "").strip())
-            except Exception:
-                continue
-            if raw_q <= 0 or raw_c <= 0:
-                continue
-
-            if market == "TW" and (is_share_unit or raw_q >= 100):
-                qty = round(raw_q / 1000.0, 4)
-            else:
-                qty = round(raw_q, 4)
-
-            parsed_holdings[sym] = {
-                "market": market,
-                "quantity": qty,
-                "avg_cost": round(raw_c, 4),
-            }
-
-        if not parsed_holdings:
-            return {"status": "error", "message": "CSV 中未解析出任何有效持股紀錄。"}
-
-        if not dry_run:
-            ledger = self.load_raw_ledger()
-            ledger["holdings"] = parsed_holdings
-            gh_ok, gh_msg = self.save_raw_ledger(ledger)
-            return {
-                "status": "synced",
-                "count": len(parsed_holdings),
-                "holdings": parsed_holdings,
-                "cloud_sync": gh_msg if gh_ok else "本地已更新",
-            }
-
-        return {"status": "preview", "count": len(parsed_holdings), "holdings": parsed_holdings}
-
-
-class UnifiedMobileAgentService:
-    def __init__(self):
-        self.portfolio = PortfolioManager()
-        self.risk_guard = RiskGuard()
-        self._yf_ticker_cache: dict[str, str] = {}
-        self._meta_cache: dict[str, tuple[float, dict]] = {}
-        self._ohlcv_cache: dict[str, tuple[float, pd.DataFrame, str]] = {}
-
-    def _fetch_coinbase_candles(self, base_sym: str, interval: str) -> pd.DataFrame:
-        """從 Coinbase 公開行情抓取加密貨幣即時 1分/5分/15分/60分/日 K線（無美東伺服器地區封鎖限制）"""
-        gran_map = {"1m": 60, "5m": 300, "15m": 900, "60m": 3600, "1d": 86400}
-        gran = gran_map.get(interval)
-        if not gran:
-            return pd.DataFrame()
-        url = f"https://api.exchange.coinbase.com/products/{base_sym}-USD/candles"
-        try:
-            resp = requests.get(
-                url,
-                params={"granularity": gran},
-                headers={"User-Agent": "YuantaAIMobile/1.0"},
-                timeout=6,
-            )
-            if resp.status_code != 200:
-                return pd.DataFrame()
-            raw = resp.json()
-            if not isinstance(raw, list) or len(raw) < 10:
-                return pd.DataFrame()
-            rows = []
-            for item in reversed(raw):
-                if len(item) >= 6:
-                    ts = pd.to_datetime(int(item[0]), unit="s", utc=True).tz_convert("Asia/Taipei")
-                    rows.append(
-                        {
-                            "Datetime": ts,
-                            "Open": float(item[3]),
-                            "High": float(item[2]),
-                            "Low": float(item[1]),
-                            "Close": float(item[4]),
-                            "Volume": float(item[5]),
-                        }
-                    )
-            df = pd.DataFrame(rows).set_index("Datetime")
-            return df
-        except Exception:
-            return pd.DataFrame()
-
-    def _resolve_yf_ticker_and_history(
-        self, symbol: str, period: str = "1y", interval: str = "1d"
-    ) -> tuple[str, pd.DataFrame]:
-        """自動解析台股 (.TW/.TWO)、加密貨幣 (-USD) 與美股，支援 1m / 5m / 15m / 60m / 1d"""
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        now = time.time()
-
-        ttl_map = {"1m": 2.0, "5m": 8.0, "15m": 15.0, "60m": 30.0, "1d": 90.0}
-        ttl = ttl_map.get(interval, 60.0)
-        cache_key = f"{sym}:{period}:{interval}"
-
-        cached = self._ohlcv_cache.get(cache_key)
-        if cached and (now - cached[0]) < ttl:
-            return cached[2], cached[1].copy()
-
-        if market == "CRYPTO":
-            cb_df = self._fetch_coinbase_candles(sym, interval)
-            if not cb_df.empty and len(cb_df) >= 15:
-                yf_sym = f"{sym}-USD"
-                self._yf_ticker_cache[sym] = yf_sym
-                self._ohlcv_cache[cache_key] = (now, cb_df.copy(), yf_sym)
-                return yf_sym, cb_df
-
-        if market == "CRYPTO":
-            candidates = [f"{sym}-USD"]
-        elif market == "TW":
-            candidates = [f"{sym}.TW", f"{sym}.TWO"]
-        else:
-            candidates = [sym]
-
-        if sym in self._yf_ticker_cache:
-            pref = self._yf_ticker_cache[sym]
-            candidates = [pref] + [c for c in candidates if c != pref]
-
-        for yf_sym in candidates:
-            try:
-                tk = yf.Ticker(yf_sym)
-                df = tk.history(period=period, interval=interval, auto_adjust=False)
-                if df is not None and not df.empty and len(df) >= 1:
-                    df = df.dropna(subset=["Close"]).copy()
-                    if df.index.tz is not None:
-                        target_tz = "America/New_York" if market == "US" else "Asia/Taipei"
-                        df.index = df.index.tz_convert(target_tz)
-                    self._yf_ticker_cache[sym] = yf_sym
-                    self._ohlcv_cache[cache_key] = (now, df.copy(), yf_sym)
-                    return yf_sym, df
-            except Exception:
-                continue
-
-        return candidates[0], pd.DataFrame()
-
-    def _get_stock_metadata(self, symbol: str, yf_sym: str) -> dict:
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        now = time.time()
-
-        cached = self._meta_cache.get(sym)
-        if cached and (now - cached[0]) < 600:
-            return cached[1]
-
-        if market == "CRYPTO":
-            known_name = CRYPTO_NAMES.get(sym, f"{sym} 加密貨幣")
-            ex_label = "24H 加密現貨 (USD)"
-        elif market == "TW":
-            known_name = TW_STOCK_NAMES.get(sym)
-            ex_label = "上市 (TWSE)" if yf_sym.endswith(".TW") else "上櫃 (TPEx)"
-        else:
-            known_name = US_STOCK_NAMES.get(sym)
-            ex_label = "美股 (US)"
-
-        meta = {
-            "name": known_name or sym,
-            "exchange": ex_label,
-            "sector": "加密數位資產" if market == "CRYPTO" else "—",
-            "pe_ratio": None,
-            "pb_ratio": None,
-            "dividend_yield_pct": None,
-            "market_cap": None,
-            "high_52w": None,
-            "low_52w": None,
-        }
-
-        try:
-            info = yf.Ticker(yf_sym).info or {}
-            if not known_name:
-                raw_name = info.get("shortName") or info.get("longName")
-                if raw_name:
-                    meta["name"] = str(raw_name)
-            if info.get("sector"):
-                meta["sector"] = str(info["sector"])
-            if info.get("trailingPE"):
-                meta["pe_ratio"] = round(float(info["trailingPE"]), 2)
-            elif info.get("forwardPE"):
-                meta["pe_ratio"] = round(float(info["forwardPE"]), 2)
-            if info.get("priceToBook"):
-                meta["pb_ratio"] = round(float(info["priceToBook"]), 2)
-            if info.get("dividendYield") is not None:
-                dy = float(info["dividendYield"])
-                meta["dividend_yield_pct"] = round(dy * 100 if dy < 0.35 else dy, 2)
-            if info.get("marketCap"):
-                meta["market_cap"] = int(info["marketCap"])
-            if info.get("fiftyTwoWeekHigh"):
-                meta["high_52w"] = round(float(info["fiftyTwoWeekHigh"]), 2)
-            if info.get("fiftyTwoWeekLow"):
-                meta["low_52w"] = round(float(info["fiftyTwoWeekLow"]), 2)
-        except Exception:
-            pass
-
-        self._meta_cache[sym] = (now, meta)
-        return meta
-
-    def get_usd_twd_rate(self) -> float:
-        try:
-            _, df = self._resolve_yf_ticker_and_history("TWD=X", period="5d", interval="1d")
+            df = fetch_ohlcv(sym, "CRYPTO", interval="1d", period="5d")
             if not df.empty:
-                return round(float(df["Close"].iloc[-1]), 3)
-        except Exception:
-            pass
-        return 32.5
-
-    def get_quote(self, symbol: str) -> dict:
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        yf_sym, df = self._resolve_yf_ticker_and_history(sym, period="1y", interval="1d")
-        if df.empty:
-            return {"status": "error", "message": f"查無代號 {sym} 的報價資料。"}
-
-        meta = self._get_stock_metadata(sym, yf_sym)
-        latest = df.iloc[-1]
-        prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else float(latest["Open"])
-        close_p = float(latest["Close"])
-        open_p = float(latest["Open"])
-        high_p = float(latest["High"])
-        low_p = float(latest["Low"])
-        vol = float(latest["Volume"])
-        day_chg = close_p - prev_close
-        day_chg_pct = (day_chg / prev_close * 100.0) if prev_close > 0 else 0.0
-        amp_pct = ((high_p - low_p) / prev_close * 100.0) if prev_close > 0 else 0.0
-
-        high_52w = meta["high_52w"] or round(float(df["High"].max()), 2)
-        low_52w = meta["low_52w"] or round(float(df["Low"].min()), 2)
-        pos_52w = round(((close_p - low_52w) / (high_52w - low_52w) * 100.0), 1) if high_52w > low_52w else 50.0
-
-        res = {
-            "status": "success",
-            "symbol": sym,
-            "name": meta["name"],
-            "yf_ticker": yf_sym,
-            "market": market,
-            "exchange": meta["exchange"],
-            "currency": "TWD" if market == "TW" else "USD",
-            "price": round(close_p, 2),
-            "open": round(open_p, 2),
-            "high": round(high_p, 2),
-            "low": round(low_p, 2),
-            "prev_close": round(prev_close, 2),
-            "day_change": round(day_chg, 2),
-            "day_change_pct": round(day_chg_pct, 2),
-            "amplitude_pct": round(amp_pct, 2),
-            "volume": round(vol, 2) if market == "CRYPTO" else int(vol),
-            "volume_lots": round(vol / 1000.0, 1) if market == "TW" else (round(vol, 2) if market == "CRYPTO" else int(vol)),
-            "volume_unit": "張" if market == "TW" else ("顆" if market == "CRYPTO" else "股"),
-            "sector": meta["sector"],
-            "pe_ratio": meta["pe_ratio"],
-            "pb_ratio": meta["pb_ratio"],
-            "dividend_yield_pct": meta["dividend_yield_pct"],
-            "high_52w": high_52w,
-            "low_52w": low_52w,
-            "pos_52w_pct": pos_52w,
-        }
-        return _clean_json(res)
-
-    def get_intraday_or_daily_chart_data(self, symbol: str, interval: str = "1m") -> dict:
-        """支援 1分K (1m) / 5分K (5m) / 15分K (15m) / 60分K (60m) / 日K (1d) 的即時看盤與全套技術指標"""
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        valid_intervals = {"1m": "5d", "5m": "1mo", "15m": "1mo", "60m": "3mo", "1d": "1y"}
-        if interval not in valid_intervals:
-            interval = "1d"
-        period = "1d" if (market == "CRYPTO" and interval == "1m") else valid_intervals[interval]
-
-        yf_sym, df = self._resolve_yf_ticker_and_history(sym, period=period, interval=interval)
-        if df.empty or len(df) < 5:
-            return {
-                "status": "error",
-                "message": f"查無 {sym} 的 {interval} K線資料（新掛牌 ETF 或休市時可先切換至「📅 日K」查看）。",
-            }
-
-        meta = self._get_stock_metadata(sym, yf_sym)
-        df = df.copy()
-
-        df["MA5"] = df["Close"].rolling(5).mean()
-        df["MA10"] = df["Close"].rolling(10).mean()
-        df["MA20"] = df["Close"].rolling(20).mean()
-        df["MA60"] = df["Close"].rolling(60).mean()
-
-        bb_std = df["Close"].rolling(20).std()
-        df["BB_UPPER"] = df["MA20"] + 2.0 * bb_std
-        df["BB_LOWER"] = df["MA20"] - 2.0 * bb_std
-
-        delta = df["Close"].diff()
-        gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-        loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-        rs = gain / loss.replace(0, np.nan)
-        df["RSI14"] = 100.0 - (100.0 / (1.0 + rs))
-
-        low_9 = df["Low"].rolling(9).min()
-        high_9 = df["High"].rolling(9).max()
-        rsv = ((df["Close"] - low_9) / (high_9 - low_9).replace(0, np.nan) * 100.0).fillna(50.0)
-        k_vals, d_vals = [50.0], [50.0]
-        for r in rsv.iloc[1:]:
-            k_now = (2.0 / 3.0) * k_vals[-1] + (1.0 / 3.0) * float(r)
-            d_now = (2.0 / 3.0) * d_vals[-1] + (1.0 / 3.0) * k_now
-            k_vals.append(k_now)
-            d_vals.append(d_now)
-        df["K9"] = k_vals
-        df["D9"] = d_vals
-
-        ema12 = df["Close"].ewm(span=12, adjust=False).mean()
-        ema26 = df["Close"].ewm(span=26, adjust=False).mean()
-        df["DIF"] = ema12 - ema26
-        df["MACD_SIG"] = df["DIF"].ewm(span=9, adjust=False).mean()
-        df["MACD_OSC"] = df["DIF"] - df["MACD_SIG"]
-        df["VOL_MA5"] = df["Volume"].rolling(5).mean()
-
-        latest = df.iloc[-1]
-        prev = df.iloc[-2] if len(df) >= 2 else latest
-        close_p = float(latest["Close"])
-        prev_close = float(prev["Close"])
-        bar_chg = close_p - prev_close
-        bar_chg_pct = (bar_chg / prev_close * 100.0) if prev_close > 0 else 0.0
-
-        if interval == "1d":
-            ref_close = prev_close
-        else:
-            last_date = df.index[-1].date()
-            prev_day_bars = df[df.index.date < last_date]
-            if not prev_day_bars.empty:
-                ref_close = float(prev_day_bars["Close"].iloc[-1])
+                price_usd = float(df["Close"].iloc[-1])
+                prev_c = float(df["Close"].iloc[-2]) if len(df) >= 2 else price_usd
+                chg_pct = (price_usd - prev_c) / prev_c * 100.0 if prev_c > 0 else 0.0
+                high_24 = float(df["High"].iloc[-1])
+                low_24 = float(df["Low"].iloc[-1])
+                vol_usdt = float(df["Volume"].iloc[-1]) * price_usd
             else:
-                ref_close = float(df["Open"].iloc[0])
-
-        day_chg = close_p - ref_close
-        day_chg_pct = (day_chg / ref_close * 100.0) if ref_close > 0 else 0.0
-
-        ma5 = float(latest["MA5"]) if pd.notna(latest["MA5"]) else close_p
-        ma10 = float(latest["MA10"]) if pd.notna(latest["MA10"]) else close_p
-        ma20 = float(latest["MA20"]) if pd.notna(latest["MA20"]) else close_p
-        ma60 = float(latest["MA60"]) if pd.notna(latest["MA60"]) else ma20
-        rsi14 = float(latest["RSI14"]) if pd.notna(latest["RSI14"]) else 50.0
-        k9 = float(latest["K9"])
-        d9 = float(latest["D9"])
-        prev_k9 = float(prev["K9"])
-        prev_d9 = float(prev["D9"])
-        dif = float(latest["DIF"])
-        macd_sig = float(latest["MACD_SIG"])
-        macd_osc = float(latest["MACD_OSC"])
-        bb_up = float(latest["BB_UPPER"]) if pd.notna(latest["BB_UPPER"]) else close_p * 1.02
-        bb_low = float(latest["BB_LOWER"]) if pd.notna(latest["BB_LOWER"]) else close_p * 0.98
-
-        vol_now = float(latest["Volume"])
-        vol_ma5 = float(latest["VOL_MA5"]) if pd.notna(latest["VOL_MA5"]) and latest["VOL_MA5"] > 0 else vol_now
-        vol_ratio = round(vol_now / vol_ma5, 2) if vol_ma5 > 0 else 1.0
-
-        if close_p > ma5 > ma20 > ma60:
-            trend = "短線多頭排列（站穩均線之上）"
-        elif close_p > ma20 and ma20 >= ma60:
-            trend = "偏多格局（站穩 20MA 支撐）"
-        elif close_p < ma5 < ma20 < ma60:
-            trend = "短線空頭排列（均線反壓）"
-        elif close_p < ma20 and close_p > ma60:
-            trend = "回測整理（20MA 壓回、60MA 有守）"
-        else:
-            trend = "區間震盪（觀察 20MA 突破方向）"
-
-        if k9 > 80:
-            kd_desc = "高檔超買區"
-        elif k9 < 20:
-            kd_desc = "低檔超賣區"
-        elif prev_k9 <= prev_d9 and k9 > d9:
-            kd_desc = "黃金交叉轉強"
-        elif prev_k9 >= prev_d9 and k9 < d9:
-            kd_desc = "死亡交叉轉弱"
-        else:
-            kd_desc = "K > D 偏多" if k9 >= d9 else "K < D 偏空"
-
-        if dif > 0 and macd_osc > 0:
-            macd_desc = "零軸上紅柱擴大"
-        elif dif > 0 and macd_osc <= 0:
-            macd_desc = "零軸上紅柱收斂"
-        elif dif <= 0 and macd_osc > 0:
-            macd_desc = "零軸下翻紅反彈"
-        else:
-            macd_desc = "零軸下綠柱主導"
-
-        rsi_desc = "短線過熱" if rsi14 >= 75 else ("超跌區間" if rsi14 <= 25 else ("偏多強勢" if rsi14 >= 55 else ("偏弱整理" if rsi14 <= 45 else "中性平衡")))
-        vol_desc = "明顯爆量" if vol_ratio >= 1.8 else ("溫和放量" if vol_ratio >= 1.2 else ("量縮觀望" if vol_ratio <= 0.7 else "量能平穩"))
-
-        ma20_bias = (close_p - ma20) / ma20 * 100.0 if ma20 > 0 else 0.0
-        ma60_bias = (close_p - ma60) / ma60 * 100.0 if ma60 > 0 else 0.0
-
-        recent_60 = df.tail(60)
-        swing_low_20 = float(df.tail(20)["Low"].min())
-        swing_low_60 = float(recent_60["Low"].min())
-        swing_high_20 = float(df.tail(20)["High"].max())
-        swing_high_60 = float(recent_60["High"].max())
-
-        cand_supports = [
-            ("20MA 均線支撐", ma20),
-            ("60MA 均線支撐", ma60),
-            ("近20根波段低點", swing_low_20),
-            ("布林通道下軌", bb_low),
-            ("近60根波段低點", swing_low_60),
-        ]
-        cand_resistances = [
-            ("20MA 均線反壓", ma20),
-            ("近20根波段高點", swing_high_20),
-            ("布林通道上軌", bb_up),
-            ("60MA 均線反壓", ma60),
-            ("近60根波段高點", swing_high_60),
-        ]
-
-        min_gap = 0.0015 if interval != "1d" else 0.008
-        supports = []
-        seen_s = []
-        for label, lvl in sorted(cand_supports, key=lambda x: x[1], reverse=True):
-            if 0 < lvl < close_p * 0.9995:
-                if not any(abs(lvl - s) / close_p < min_gap for s in seen_s):
-                    seen_s.append(lvl)
-                    dist = (lvl - close_p) / close_p * 100.0
-                    supports.append({"類型": label, "參考價位": round(lvl, 2), "距離現價": f"{dist:.2f}%"})
-
-        resistances = []
-        seen_r = []
-        for label, lvl in sorted(cand_resistances, key=lambda x: x[1]):
-            if lvl > close_p * 1.0005:
-                if not any(abs(lvl - r) / close_p < min_gap for r in seen_r):
-                    seen_r.append(lvl)
-                    dist = (lvl - close_p) / close_p * 100.0
-                    resistances.append({"類型": label, "參考價位": round(lvl, 2), "距離現價": f"+{dist:.2f}%"})
-
-        high_52w = meta["high_52w"] or round(float(df["High"].max()), 2)
-        low_52w = meta["low_52w"] or round(float(df["Low"].min()), 2)
-        pos_52w = round(((close_p - low_52w) / (high_52w - low_52w) * 100.0), 1) if high_52w > low_52w else 50.0
-
-        last_bar_time = df.index[-1].strftime("%Y-%m-%d %H:%M" if interval != "1d" else "%Y-%m-%d")
-
-        analysis = _clean_json(
-            {
-                "symbol": sym,
-                "name": meta["name"],
-                "yf_ticker": yf_sym,
-                "market": market,
-                "interval": interval,
-                "last_bar_time": last_bar_time,
-                "exchange": meta["exchange"],
-                "currency": "TWD" if market == "TW" else "USD",
-                "latest_close": round(close_p, 2),
-                "open": round(float(latest["Open"]), 2),
-                "high": round(float(latest["High"]), 2),
-                "low": round(float(latest["Low"]), 2),
-                "prev_close": round(ref_close, 2),
-                "day_change": round(day_chg, 2),
-                "day_change_pct": round(day_chg_pct, 2),
-                "bar_change": round(bar_chg, 2),
-                "bar_change_pct": round(bar_chg_pct, 2),
-                "volume_lots": round(vol_now / 1000.0, 1) if market == "TW" else (round(vol_now, 3) if market == "CRYPTO" else int(vol_now)),
-                "volume_unit": "張" if market == "TW" else ("顆" if market == "CRYPTO" else "股"),
-                "vol_ratio": vol_ratio,
-                "vol_interpretation": vol_desc,
-                "trend_structure": trend,
-                "indicators": {
-                    "MA5": round(ma5, 2),
-                    "MA10": round(ma10, 2),
-                    "MA20": round(ma20, 2),
-                    "MA60": round(ma60, 2),
-                    "MA20_bias_pct": f"{ma20_bias:+.2f}%",
-                    "MA60_bias_pct": f"{ma60_bias:+.2f}%",
-                    "RSI_14": round(rsi14, 1),
-                    "RSI_interpretation": rsi_desc,
-                    "K9": round(k9, 1),
-                    "D9": round(d9, 1),
-                    "KD_interpretation": kd_desc,
-                    "DIF": round(dif, 2),
-                    "MACD_signal": round(macd_sig, 2),
-                    "MACD_osc": round(macd_osc, 2),
-                    "MACD_interpretation": macd_desc,
-                    "BB_upper": round(bb_up, 2),
-                    "BB_lower": round(bb_low, 2),
-                },
-                "fundamentals": {
-                    "sector": meta["sector"],
-                    "pe_ratio": meta["pe_ratio"],
-                    "pb_ratio": meta["pb_ratio"],
-                    "dividend_yield_pct": meta["dividend_yield_pct"],
-                    "high_52w": high_52w,
-                    "low_52w": low_52w,
-                    "pos_52w_pct": pos_52w,
-                },
-                "support_levels_nearest_first": supports[:3],
-                "resistance_levels_nearest_first": resistances[:3],
-            }
-        )
-
-        return {
-            "status": "success",
-            "analysis": analysis,
-            "ohlcv_df": df.tail(150),
-        }
-
-    def get_chart_data(self, symbol: str) -> dict:
-        return self.get_intraday_or_daily_chart_data(symbol, interval="1d")
-
-    def get_technical_indicators(self, symbol: str) -> dict:
-        res = self.get_chart_data(symbol)
-        if res.get("status") != "success":
-            return _clean_json(res)
-        return _clean_json({"status": "success", "data": res["analysis"]})
-
-    def get_inventory(self) -> dict:
-        ledger = self.portfolio.load_raw_ledger()
-        raw_holdings = ledger.get("holdings", {})
-        usd_twd = self.get_usd_twd_rate()
-
-        items = []
-        total_val_twd = 0.0
-        total_cost_twd = 0.0
-
-        for sym, info in raw_holdings.items():
-            # 強制以 detect_market 校正台股代號（如 00403A）
-            detected = detect_market(sym)
-            market = "TW" if detected == "TW" else (info.get("market") or detected)
-            qty = float(info.get("quantity", 0.0))
-            avg_cost = float(info.get("avg_cost", 0.0))
-            if qty <= 0:
                 continue
 
-            q = self.get_quote(sym)
-            cur_price = float(q["price"]) if q.get("status") == "success" else avg_cost
-            default_name = CRYPTO_NAMES.get(sym, sym) if market == "CRYPTO" else (
-                TW_STOCK_NAMES.get(sym, sym) if market == "TW" else US_STOCK_NAMES.get(sym, sym)
-            )
-            stock_name = q.get("name", default_name) if q.get("status") == "success" else default_name
-            day_chg_pct = float(q.get("day_change_pct", 0.0)) if q.get("status") == "success" else 0.0
+        dec = 6 if price_usd < 0.1 else (4 if price_usd < 10 else 2)
+        rows.append({
+            "幣種": sym,
+            "USD 報價": round(price_usd, dec),
+            "TWD 報價": round(price_usd * usd_twd, 2 if price_usd * usd_twd >= 1 else 4),
+            "24H 漲跌幅(%)": round(chg_pct, 2),
+            "24H 最高(USD)": round(high_24, dec),
+            "24H 最低(USD)": round(low_24, dec),
+            "24H 成交額(百萬U)": round(vol_usdt / 1_000_000.0, 2),
+        })
+    return pd.DataFrame(rows)
 
-            if market == "TW":
-                mv_local = cur_price * qty * 1000.0
-                cost_local = avg_cost * qty * 1000.0
-                pnl_local = mv_local - cost_local
-                mv_twd = mv_local
-                cost_twd = cost_local
-            else:
-                mv_local = cur_price * qty
-                cost_local = avg_cost * qty
-                pnl_local = mv_local - cost_local
-                mv_twd = mv_local * usd_twd
-                cost_twd = cost_local * usd_twd
 
-            pnl_pct = (pnl_local / cost_local * 100.0) if cost_local > 0 else 0.0
-            total_val_twd += mv_twd
-            total_cost_twd += cost_twd
+# ==============================================================================
+# 3. 急拉監控評分與最新 15 分鐘 5分K 短線斜率掃描
+# ==============================================================================
 
-            broker_label = "元大台股" if market == "TW" else ("加密現貨" if market == "CRYPTO" else "元大複委託")
-            unit_label = "張" if market == "TW" else ("顆" if market == "CRYPTO" else "股")
+def compute_surge_ranking(df_market: pd.DataFrame, top_n: int = 30) -> pd.DataFrame:
+    if df_market.empty:
+        return df_market
+    df = df_market.copy()
+    prev_c = df["昨收"].replace(0, np.nan).fillna(df["成交價"])
+    high_p = df["最高"]
+    low_p = df["最低"]
+    close_p = df["成交價"]
 
-            items.append(
-                {
-                    "symbol": sym,
-                    "name": stock_name,
-                    "market": market,
-                    "broker": broker_label,
-                    "unit": unit_label,
-                    "quantity": round(qty, 4),
-                    "avg_cost": round(avg_cost, 2),
-                    "current_price": round(cur_price, 2),
-                    "day_change_pct": round(day_chg_pct, 2),
-                    "market_value_local": round(mv_local, 2),
-                    "market_value_twd": round(mv_twd, 0),
-                    "unrealized_pnl_local": round(pnl_local, 2),
-                    "unrealized_pnl_pct": round(pnl_pct, 2),
-                }
-            )
+    # 1. 漲幅動能
+    gain_pct = df["漲跌幅(%)"].clip(lower=-10, upper=20)
+    # 2. 日內振幅爆發 (%)
+    amp_pct = ((high_p - low_p) / prev_c * 100.0).clip(lower=0, upper=25)
+    # 3. 收盤近當日最高點強度 (0 ~ 1)
+    hl_span = (high_p - low_p).replace(0, np.nan)
+    close_pos = ((close_p - low_p) / hl_span).fillna(0.5).clip(0, 1)
 
-        for it in items:
-            w = (it["market_value_twd"] / total_val_twd * 100.0) if total_val_twd > 0 else 0.0
-            it["portfolio_weight_pct"] = f"{w:.1f}%"
+    surge_score = (gain_pct * 4.5) + (amp_pct * 2.5) + (close_pos * 30.0)
+    df["日內振幅(%)"] = amp_pct.round(2)
+    df["近高點強度(%)"] = (close_pos * 100.0).round(1)
+    df["急拉評分"] = surge_score.round(1)
 
-        total_pnl_twd = total_val_twd - total_cost_twd
-        total_pnl_pct = (total_pnl_twd / total_cost_twd * 100.0) if total_cost_twd > 0 else 0.0
+    df = df[df["漲跌幅(%)"] > 0].sort_values("急拉評分", ascending=False).head(top_n).reset_index(drop=True)
+    df.index = df.index + 1
+    return df
 
-        return _clean_json(
-            {
-                "status": "success",
-                "live_usd_twd_rate": usd_twd,
-                "total_portfolio_value_twd": round(total_val_twd, 0),
-                "total_cost_twd": round(total_cost_twd, 0),
-                "total_unrealized_pnl_twd": round(total_pnl_twd, 0),
-                "total_unrealized_pnl_pct": round(total_pnl_pct, 2),
-                "holdings": items,
-            }
-        )
 
-    def get_masked_inventory_for_ai(self) -> dict:
-        inv = self.get_inventory()
-        masked_list = [
-            {
-                "symbol": h["symbol"],
-                "name": h["name"],
-                "market": h["market"],
-                "broker": h["broker"],
-                "avg_cost": h["avg_cost"],
-                "current_price": h["current_price"],
-                "day_change_pct": h["day_change_pct"],
-                "unrealized_pnl_pct": h["unrealized_pnl_pct"],
-                "portfolio_weight_pct": h["portfolio_weight_pct"],
-            }
-            for h in inv.get("holdings", [])
-        ]
-        return _clean_json(
-            {
-                "status": "success",
-                "privacy_note": "已自動遮罩實際持股數量與總資產金額，僅提供佔比與報酬率供投顧分析。",
-                "holdings_count": len(masked_list),
-                "total_unrealized_pnl_pct": inv.get("total_unrealized_pnl_pct", 0.0),
-                "holdings": masked_list,
-            }
-        )
+def scan_15m_5m_slope(symbols: List[str], market: str = "TW") -> pd.DataFrame:
+    """掃描最新 3 根 5分K（15分鐘）短線急拉斜率與爆量倍數"""
+    results = []
+    for sym in symbols[:15]:
+        df5 = fetch_ohlcv(sym, market=market, interval="5m", period="1d")
+        if df5.empty or len(df5) < 4:
+            continue
+        last3 = df5.iloc[-3:]
+        p_start = float(last3["Open"].iloc[0])
+        p_end = float(last3["Close"].iloc[-1])
+        slope_pct = ((p_end - p_start) / p_start * 100.0) if p_start > 0 else 0.0
 
-    def prepare_yuanta_order_ticket(
-        self, symbol: str, action: str, price: float, quantity: float
-    ) -> dict:
-        sym = normalize_symbol(symbol)
-        market = detect_market(sym)
-        act = action.strip().capitalize()
-        if act not in ("Buy", "Sell"):
-            return {"status": "error", "message": "買賣方向請填 Buy 或 Sell"}
+        avg_vol = float(df5["Volume"].iloc[:-3].mean()) if len(df5) > 3 else float(df5["Volume"].mean())
+        recent_vol = float(last3["Volume"].mean())
+        vol_ratio = (recent_vol / avg_vol) if avg_vol > 0 else 1.0
 
-        q = self.get_quote(sym)
-        if q.get("status") != "success":
-            return {"status": "error", "message": q.get("message", f"無法取得 {sym} 市價")}
+        results.append({
+            "代號": sym,
+            "最新現價": round(p_end, 2),
+            "15分鐘漲幅斜率(%)": round(slope_pct, 2),
+            "5分K量能放大倍數": round(vol_ratio, 2),
+            "短線狀態": "🔥 急拉噴出" if slope_pct >= 1.2 and vol_ratio >= 1.5 else ("⚡ 溫和墊高" if slope_pct > 0.3 else "盤整"),
+        })
+    if not results:
+        return pd.DataFrame()
+    return pd.DataFrame(results).sort_values("15分鐘漲幅斜率(%)", ascending=False).reset_index(drop=True)
 
-        mkt_price = float(q["price"])
-        ok, reason = self.risk_guard.check_order(sym, market, act, price, quantity, mkt_price)
-        if not ok:
-            return {"status": "blocked_by_risk_guard", "reason": reason}
 
-        est_amount = price * quantity * (1000.0 if market == "TW" else 1.0)
-        unit_label = "張" if market == "TW" else ("顆" if market == "CRYPTO" else "股")
-        ticket = {
-            "交易平台": "元大證券 - 投資先生 App" if market != "CRYPTO" else "加密貨幣交易所",
-            "帳戶別": "台股現貨帳戶" if market == "TW" else ("現貨交易帳戶" if market == "CRYPTO" else "海外複委託（美股）"),
-            "交易標的": f"{sym} ({q.get('name', sym)})",
-            "買賣方向": "買進 (Buy)" if act == "Buy" else "賣出 (Sell)",
-            "委託條件": "限價 (ROD)",
-            "委託價格": f"{price} {'TWD' if market == 'TW' else 'USD'}",
-            "委託數量": f"{quantity} {unit_label}",
-            "目前參考市價": f"{mkt_price} {'TWD' if market == 'TW' else 'USD'}",
-            "預估交易金額": f"${est_amount:,.2f} {'TWD' if market == 'TW' else 'USD'}",
-        }
-        return _clean_json({"status": "ready", "ticket": ticket})
+# ==============================================================================
+# 4. 技術分析指標、價量參考線、趨勢線與費波那契計算
+# ==============================================================================
 
-    def record_trade_execution(
-        self, symbol: str, action: str, price: float, quantity: float, fee: float = 0.0
-    ) -> dict:
-        return _clean_json(self.portfolio.record_trade(symbol, action, price, quantity, fee))
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    close = out["Close"]
+    high = out["High"]
+    low = out["Low"]
+    vol = out["Volume"]
 
-    def send_line_brief(self, market: str = "TW") -> tuple[bool, str]:
-        token = get_secret("LINE_CHANNEL_ACCESS_TOKEN")
-        user_id = get_secret("LINE_USER_ID")
-        if not token or not user_id:
-            return False, "尚未設定 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID（可至 Streamlit Secrets 填入）。"
+    # Moving Averages
+    for w in (5, 10, 20, 60):
+        out[f"MA{w}"] = close.rolling(w).mean()
+    out["EMA12"] = close.ewm(span=12, adjust=False).mean()
+    out["EMA26"] = close.ewm(span=26, adjust=False).mean()
 
-        inv = self.get_inventory()
-        mkt_holdings = [h for h in inv.get("holdings", []) if h["market"] == market]
-        title = "🇹🇼 元大台股盤前庫存快報" if market == "TW" else "🇺🇸 元大美股盤前庫存快報"
-        now_str = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M")
+    # Bollinger Bands (20, 2)
+    bb_mid = close.rolling(20).mean()
+    bb_std = close.rolling(20).std()
+    out["BB_MID"] = bb_mid
+    out["BB_UPPER"] = bb_mid + 2.0 * bb_std
+    out["BB_LOWER"] = bb_mid - 2.0 * bb_std
 
-        lines = [f"{title} ({now_str})", "━━━━━━━━━━━━━━"]
-        if not mkt_holdings:
-            lines.append(f"目前尚無{'台股' if market == 'TW' else '美股'}持股紀錄。")
-        else:
-            for h in mkt_holdings:
-                ta_res = self.get_chart_data(h["symbol"])
-                trend_hint = ""
-                if ta_res.get("status") == "success":
-                    ind = ta_res["analysis"]["indicators"]
-                    trend_hint = f" | 月線:{ind['MA20']} KD({ind['K9']}/{ind['D9']})"
-                lines.append(
-                    f"• {h['symbol']} {h['name']}: 現價 {h['current_price']} ({h['unrealized_pnl_pct']:+.2f}%){trend_hint}"
-                )
+    # Volume MA5
+    out["VOL_MA5"] = vol.rolling(5).mean()
 
-        msg_text = "\n".join(lines)
-        try:
-            resp = requests.post(
-                "https://api.line.me/v2/bot/message/push",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "to": user_id,
-                    "messages": [{"type": "text", "text": msg_text[:4900]}],
-                },
-                timeout=12,
-            )
-            if resp.status_code == 200:
-                return True, f"✅ 已成功發送 {title} 至您的 LINE！"
-            return False, f"❌ LINE API 回傳錯誤 ({resp.status_code})：{resp.text}"
-        except Exception as e:
-            return False, f"❌ 發送失敗：{e}"
+    # MACD (12, 26, 9)
+    out["MACD"] = out["EMA12"] - out["EMA26"]
+    out["MACD_SIGNAL"] = out["MACD"].ewm(span=9, adjust=False).mean()
+    out["MACD_HIST"] = out["MACD"] - out["MACD_SIGNAL"]
+
+    # KD (9, 3, 3)
+    low_9 = low.rolling(9).min()
+    high_9 = high.rolling(9).max()
+    rsv = ((close - low_9) / (high_9 - low_9).replace(0, np.nan) * 100.0).fillna(50.0)
+    k_vals, d_vals = [], []
+    k_prev, d_prev = 50.0, 50.0
+    for r in rsv:
+        k_curr = (2.0 / 3.0) * k_prev + (1.0 / 3.0) * float(r)
+        d_curr = (2.0 / 3.0) * d_prev + (1.0 / 3.0) * k_curr
+        k_vals.append(k_curr)
+        d_vals.append(d_curr)
+        k_prev, d_prev = k_curr, d_curr
+    out["K"] = k_vals
+    out["D"] = d_vals
+
+    # RSI (14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out["RSI14"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+    # Cumulative VWAP
+    typical_price = (high + low + close) / 3.0
+    cum_vol = vol.cumsum().replace(0, np.nan)
+    out["VWAP"] = (typical_price * vol).cumsum() / cum_vol
+
+    return out
+
+
+def compute_price_volume_levels(df: pd.DataFrame, bins: int = 30) -> Dict[str, Any]:
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+    vol = df["Volume"]
+
+    # POC (Volume Profile Point of Control)
+    p_min, p_max = float(low.min()), float(high.max())
+    if p_max > p_min:
+        edges = np.linspace(p_min, p_max, bins + 1)
+        typical = ((high + low + close) / 3.0).values
+        bin_idx = np.clip(np.digitize(typical, edges) - 1, 0, bins - 1)
+        vol_profile = np.zeros(bins)
+        for idx, v in zip(bin_idx, vol.values):
+            vol_profile[idx] += float(v)
+        max_bin = int(np.argmax(vol_profile))
+        poc_price = float((edges[max_bin] + edges[max_bin + 1]) / 2.0)
+    else:
+        poc_price = float(close.iloc[-1])
+
+    # Max single-bar volume spike reference
+    max_vol_idx = vol.idxmax()
+    max_vol_row = df.loc[max_vol_idx]
+
+    prev_close = float(close.iloc[-2]) if len(df) >= 2 else float(close.iloc[-1])
+    day_open = float(df["Open"].iloc[-1])
+
+    return {
+        "poc": round(poc_price, 4),
+        "max_vol_time": max_vol_idx,
+        "max_vol_close": round(float(max_vol_row["Close"]), 4),
+        "max_vol_high": round(float(max_vol_row["High"]), 4),
+        "max_vol_low": round(float(max_vol_row["Low"]), 4),
+        "prev_close": round(prev_close, 4),
+        "day_open": round(day_open, 4),
+    }
+
+
+def compute_trendlines_and_fib(df: pd.DataFrame) -> Dict[str, Any]:
+    n = len(df)
+    x = np.arange(n, dtype=float)
+    y = df["Close"].values.astype(float)
+
+    # Linear Regression ± 1.5 sigma
+    slope, intercept = np.polyfit(x, y, 1)
+    reg_line = slope * x + intercept
+    resid_std = float(np.std(y - reg_line))
+    reg_upper = reg_line + 1.5 * resid_std
+    reg_lower = reg_line - 1.5 * resid_std
+
+    # Auto Swing High Resistance & Swing Low Support lines
+    half = max(3, n // 2)
+    h1_idx = int(np.argmax(df["High"].values[:half]))
+    h2_idx = half + int(np.argmax(df["High"].values[half:]))
+    if h2_idx > h1_idx:
+        res_slope = (df["High"].iloc[h2_idx] - df["High"].iloc[h1_idx]) / (h2_idx - h1_idx)
+        res_line = df["High"].iloc[h1_idx] + res_slope * (x - h1_idx)
+    else:
+        res_line = np.full(n, float(df["High"].max()))
+
+    l1_idx = int(np.argmin(df["Low"].values[:half]))
+    l2_idx = half + int(np.argmin(df["Low"].values[half:]))
+    if l2_idx > l1_idx:
+        sup_slope = (df["Low"].iloc[l2_idx] - df["Low"].iloc[l1_idx]) / (l2_idx - l1_idx)
+        sup_line = df["Low"].iloc[l1_idx] + sup_slope * (x - l1_idx)
+    else:
+        sup_line = np.full(n, float(df["Low"].min()))
+
+    # Fibonacci Retracement (0.236, 0.382, 0.5, 0.618, 0.786)
+    swing_high = float(df["High"].max())
+    swing_low = float(df["Low"].min())
+    diff = swing_high - swing_low
+    fib_levels = {
+        "Fib 0.0 (高點)": round(swing_high, 4),
+        "Fib 0.236": round(swing_high - 0.236 * diff, 4),
+        "Fib 0.382": round(swing_high - 0.382 * diff, 4),
+        "Fib 0.500": round(swing_high - 0.500 * diff, 4),
+        "Fib 0.618": round(swing_high - 0.618 * diff, 4),
+        "Fib 0.786": round(swing_high - 0.786 * diff, 4),
+        "Fib 1.0 (低點)": round(swing_low, 4),
+    }
+
+    return {
+        "reg_mid": reg_line,
+        "reg_upper": reg_upper,
+        "reg_lower": reg_lower,
+        "res_line": res_line,
+        "sup_line": sup_line,
+        "fib": fib_levels,
+    }
