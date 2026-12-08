@@ -1052,30 +1052,189 @@ def parse_uploaded_portfolio_file(file_bytes: bytes, filename: str) -> List[Dict
 # 3. 即時匯率與多市場行情資料擷取
 # ==============================================================================
 
-def _fetch_yahoo_chart_rest(ticker: str, interval: str = "1d", period: str = "6mo") -> pd.DataFrame:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-    params = {"interval": interval, "range": period}
-    r = requests.get(url, params=params, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-    if r.status_code != 200:
-        return pd.DataFrame()
-    res = r.json().get("chart", {}).get("result")
-    if not res:
-        return pd.DataFrame()
-    item = res[0]
-    ts = item.get("timestamp") or []
-    quote = (item.get("indicators", {}).get("quote") or [{}])[0]
-    if not ts or not quote.get("close"):
-        return pd.DataFrame()
-    df = pd.DataFrame({
-        "Open": quote.get("open"),
-        "High": quote.get("high"),
-        "Low": quote.get("low"),
-        "Close": quote.get("close"),
-        "Volume": quote.get("volume"),
-    }, index=pd.to_datetime(ts, unit="s"))
-    df.dropna(subset=["Close"], inplace=True)
-    df["Volume"] = df["Volume"].fillna(0)
-    return df
+def _fetch_yahoo_chart_rest(
+    ticker: str,
+    interval: str = "1d",
+    period: str = "6mo",
+    include_prepost: bool = True,
+) -> pd.DataFrame:
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{ticker}"
+            params = {
+                "interval": interval,
+                "range": period,
+                "includePrePost": "true" if include_prepost else "false",
+            }
+            r = requests.get(url, params=params, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200:
+                continue
+            res = r.json().get("chart", {}).get("result")
+            if not res:
+                continue
+            item = res[0]
+            ts = item.get("timestamp") or []
+            quote = (item.get("indicators", {}).get("quote") or [{}])[0]
+            if not ts or not quote.get("close"):
+                continue
+            idx = pd.to_datetime(ts, unit="s", utc=True)
+            if ticker.endswith(".TW") or ticker.endswith(".TWO"):
+                idx = idx.tz_convert("Asia/Taipei").tz_localize(None)
+            elif ticker.endswith("-USD"):
+                idx = idx.tz_convert("Asia/Taipei").tz_localize(None)
+            else:
+                idx = idx.tz_convert("Asia/Taipei").tz_localize(None)
+            df = pd.DataFrame({
+                "Open": quote.get("open"),
+                "High": quote.get("high"),
+                "Low": quote.get("low"),
+                "Close": quote.get("close"),
+                "Volume": quote.get("volume"),
+            }, index=idx)
+            df.dropna(subset=["Close"], inplace=True)
+            df["Open"] = df["Open"].fillna(df["Close"])
+            df["High"] = df["High"].fillna(df["Close"])
+            df["Low"] = df["Low"].fillna(df["Close"])
+            df["Volume"] = df["Volume"].fillna(0)
+            if len(df) >= 2:
+                return df
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+# ==============================================================================
+# 美股全日交易 (24H / 盤前 / 盤中 / 盤後 / 夜盤) 時段與即時報價引擎
+# ==============================================================================
+
+def get_us_market_session_info() -> Dict[str, Any]:
+    """判斷目前美股所處之全日交易時段（美東時間 ET & 台灣時間 TST）"""
+    try:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        now_tw = datetime.now(ZoneInfo("Asia/Taipei"))
+    except Exception:
+        from datetime import timezone, timedelta
+        now_et = datetime.now(timezone(timedelta(hours=-5)))
+        now_tw = datetime.now(timezone(timedelta(hours=8)))
+
+    wd = now_et.weekday()  # 0=Mon ... 6=Sun
+    hm = now_et.hour * 60 + now_et.minute
+    tw_str = now_tw.strftime("%H:%M")
+
+    # 週六全天 或 週日美東 20:00 前為休市
+    if wd == 5 or (wd == 6 and hm < 20 * 60):
+        return {
+            "session": "CLOSED",
+            "label": "⏸️ 美股休市 (盤後價)",
+            "short_label": "⏸️ 休市",
+            "is_extended": True,
+            "tw_time": tw_str,
+        }
+    if 4 * 60 <= hm < 9 * 60 + 30:
+        return {
+            "session": "PRE",
+            "label": "🌅 美股盤前 (Pre-Market)",
+            "short_label": "🌅 盤前",
+            "is_extended": True,
+            "tw_time": tw_str,
+        }
+    if 9 * 60 + 30 <= hm < 16 * 60:
+        return {
+            "session": "REGULAR",
+            "label": "🔥 美股盤中 (Regular)",
+            "short_label": "🔥 盤中",
+            "is_extended": False,
+            "tw_time": tw_str,
+        }
+    if 16 * 60 <= hm < 20 * 60:
+        return {
+            "session": "POST",
+            "label": "🌙 美股盤後 (After-Hours)",
+            "short_label": "🌙 盤後",
+            "is_extended": True,
+            "tw_time": tw_str,
+        }
+    return {
+        "session": "OVERNIGHT",
+        "label": "🌃 美股夜盤 (24H Overnight)",
+        "short_label": "🌃 夜盤",
+        "is_extended": True,
+        "tw_time": tw_str,
+    }
+
+
+def fetch_us_extended_quote(symbol: str) -> Dict[str, Any]:
+    """
+    取得美股全日交易（盤前＋盤中＋盤後＋夜盤 24H）最即時報價與漲跌幅。
+    """
+    sym = symbol.strip().upper()
+    sess_info = get_us_market_session_info()
+    sess = sess_info["session"]
+
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{sym}"
+            params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
+            r = requests.get(url, params=params, timeout=7, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200:
+                continue
+            res = r.json().get("chart", {}).get("result")
+            if not res:
+                continue
+            item = res[0]
+            meta = item.get("meta", {})
+            reg_p = float(meta.get("regularMarketPrice") or 0.0)
+            prev_c = float(meta.get("chartPreviousClose") or meta.get("previousClose") or reg_p)
+            pre_p = float(meta.get("preMarketPrice") or 0.0)
+            post_p = float(meta.get("postMarketPrice") or 0.0)
+            overnight_p = float(meta.get("overnightMarketPrice") or 0.0)
+
+            quote = (item.get("indicators", {}).get("quote") or [{}])[0]
+            closes = [float(c) for c in (quote.get("close") or []) if c is not None and float(c) > 0]
+            latest_1m = closes[-1] if closes else 0.0
+
+            if sess == "REGULAR":
+                live_p = latest_1m or reg_p
+            elif sess == "PRE":
+                live_p = pre_p or latest_1m or reg_p
+            elif sess == "POST":
+                live_p = post_p or latest_1m or reg_p
+            elif sess == "OVERNIGHT":
+                live_p = overnight_p or post_p or latest_1m or reg_p
+            else:
+                live_p = post_p or overnight_p or latest_1m or reg_p
+
+            if live_p <= 0:
+                live_p = reg_p or prev_c
+            if prev_c <= 0:
+                prev_c = live_p
+            if reg_p <= 0:
+                reg_p = live_p
+
+            day_chg = live_p - prev_c
+            day_chg_pct = (day_chg / prev_c * 100.0) if prev_c > 0 else 0.0
+            ext_chg = live_p - reg_p
+            ext_chg_pct = (ext_chg / reg_p * 100.0) if reg_p > 0 else 0.0
+
+            return {
+                "symbol": sym,
+                "price": round(live_p, 4),
+                "regular_price": round(reg_p, 4),
+                "prev_close": round(prev_c, 4),
+                "day_chg": round(day_chg, 4),
+                "day_chg_pct": round(day_chg_pct, 2),
+                "ext_chg": round(ext_chg, 4),
+                "ext_chg_pct": round(ext_chg_pct, 2),
+                "session": sess,
+                "session_label": sess_info["label"],
+                "short_label": sess_info["short_label"],
+                "is_extended": sess_info["is_extended"],
+                "tw_time": sess_info["tw_time"],
+            }
+        except Exception:
+            continue
+
+    return {}
 
 
 def get_usd_twd_rate() -> float:
@@ -1108,16 +1267,28 @@ def resolve_yf_ticker(symbol: str, market: str = "AUTO") -> str:
     return s
 
 
-def fetch_ohlcv(symbol: str, market: str = "AUTO", interval: str = "1d", period: str = "6mo") -> pd.DataFrame:
+def fetch_ohlcv(
+    symbol: str,
+    market: str = "AUTO",
+    interval: str = "1d",
+    period: str = "6mo",
+    include_prepost: bool = True,
+) -> pd.DataFrame:
     s = symbol.strip().upper()
     m = market.strip().upper()
 
-    if interval in ("1m", "2m", "5m", "15m", "30m"):
-        if period not in ("1d", "5d", "7d", "1mo"):
-            period = "5d"
+    if interval == "1m":
+        periods_to_try = [period if period in ("1d", "2d", "5d") else "2d", "1d", "5d"]
+    elif interval in ("2m", "5m", "15m", "30m"):
+        periods_to_try = [period if period in ("1d", "5d", "7d", "1mo") else "5d", "5d"]
     elif interval == "60m":
-        if period not in ("5d", "1mo", "3mo", "6mo"):
-            period = "1mo"
+        periods_to_try = [period if period in ("5d", "1mo", "3mo", "6mo") else "1mo", "1mo"]
+    else:
+        periods_to_try = [period]
+
+    # 去重保持順序
+    seen_p = set()
+    periods_to_try = [p for p in periods_to_try if not (p in seen_p or seen_p.add(p))]
 
     candidates = []
     if m == "TW" or (m == "AUTO" and re.match(r"^\d{4,6}[A-Z]?$", s)):
@@ -1126,24 +1297,33 @@ def fetch_ohlcv(symbol: str, market: str = "AUTO", interval: str = "1d", period:
     else:
         candidates = [resolve_yf_ticker(s, m)]
 
+    is_us = m == "US" or (m == "AUTO" and not re.match(r"^\d{4,6}[A-Z]?$", s) and s not in DEFAULT_CRYPTO_SYMBOLS and not s.endswith("-USD"))
+
     for ticker in candidates:
-        try:
-            df = pd.DataFrame()
-            if yf is not None:
-                df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
-            if df is None or df.empty:
-                df = _fetch_yahoo_chart_rest(ticker, interval=interval, period=period)
-            if df is not None and not df.empty and len(df) >= 2:
-                df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-                df.dropna(subset=["Close"], inplace=True)
-                if df.index.tz is not None:
-                    df.index = df.index.tz_localize(None)
-                return df
-        except Exception:
-            continue
+        for per in periods_to_try:
+            try:
+                df = _fetch_yahoo_chart_rest(ticker, interval=interval, period=per, include_prepost=include_prepost)
+                if (df is None or df.empty) and yf is not None:
+                    df = yf.Ticker(ticker).history(period=per, interval=interval, prepost=include_prepost, auto_adjust=False)
+                    if df is not None and not df.empty and df.index.tz is not None:
+                        df.index = df.index.tz_convert("Asia/Taipei").tz_localize(None)
+                if df is not None and not df.empty and len(df) >= 2:
+                    df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+                    df.dropna(subset=["Close"], inplace=True)
+                    # 若為美股日K，貼合全日交易最新即時報價更新最新一根K棒
+                    if is_us and interval == "1d":
+                        ext_q = fetch_us_extended_quote(s)
+                        if ext_q and ext_q.get("price", 0) > 0:
+                            lp = float(ext_q["price"])
+                            df.iloc[-1, df.columns.get_loc("Close")] = lp
+                            if lp > float(df["High"].iloc[-1]):
+                                df.iloc[-1, df.columns.get_loc("High")] = lp
+                            if lp < float(df["Low"].iloc[-1]):
+                                df.iloc[-1, df.columns.get_loc("Low")] = lp
+                    return df
+            except Exception:
+                continue
     return pd.DataFrame()
-
-
 def fetch_quote_batch(records: List[Dict[str, Any]], usd_twd: float) -> pd.DataFrame:
     rows = []
     for rec in records:
