@@ -1,3 +1,4 @@
+# Version: v4 (1m K-line + US 24H Extended Session + Surge Ranking Fix)
 """
 core_engine.py
 台美股＋加密貨幣投資組合管理、美股產業類別選股、公司業務屬性標籤、AI 智能診斷核心引擎

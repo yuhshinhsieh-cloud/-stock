@@ -1,19 +1,20 @@
 """
 app.py
-極簡券商級 AI 台美股＆加密貨幣看盤系統（支援手機橫向滑動介面 ＋ 舊版引擎完整容錯）
+極簡券商級 AI 台美股＆加密貨幣看盤系統（支援手機橫向滑動 ＋ 1分K ＋ 美股全日24H即時報價）
 """
 
 from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 
 import core_engine as ce
@@ -195,6 +196,17 @@ st.markdown(
         margin-right: 6px;
         margin-top: 6px;
     }
+    .ext-badge {
+        display: inline-block;
+        background: rgba(16, 185, 129, 0.16);
+        border: 1px solid rgba(52, 211, 153, 0.45);
+        color: #6ee7b7;
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        margin-top: 6px;
+    }
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
     </style>
@@ -203,7 +215,7 @@ st.markdown(
 )
 
 # ==============================================================================
-# 1. 內建完整容錯引擎（即使 GitHub 上 core_engine.py 尚未覆蓋為最新版也 100% 正常運作）
+# 1. 美股全日交易 (24H 盤前/盤中/盤後/夜盤) ＋ 1分K ＋ 完整容錯引擎
 # ==============================================================================
 
 FALLBACK_US_SECTOR_STOCKS: Dict[str, List[str]] = {
@@ -262,6 +274,167 @@ FALLBACK_ALIASES: Dict[str, Tuple[str, str]] = {
     "禮來": ("LLY", "US"), "比特幣": ("BTC", "CRYPTO"), "以太坊": ("ETH", "CRYPTO"),
     "以太幣": ("ETH", "CRYPTO"), "索拉納": ("SOL", "CRYPTO"),
 }
+
+
+def _get_us_session_info() -> Dict[str, Any]:
+    fn = getattr(ce, "get_us_market_session_info", None)
+    if callable(fn):
+        return fn()
+    try:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        now_tw = datetime.now(ZoneInfo("Asia/Taipei"))
+    except Exception:
+        now_et = datetime.now(timezone(timedelta(hours=-5)))
+        now_tw = datetime.now(timezone(timedelta(hours=8)))
+    wd = now_et.weekday()
+    hm = now_et.hour * 60 + now_et.minute
+    tw_str = now_tw.strftime("%H:%M")
+    if wd == 5 or (wd == 6 and hm < 20 * 60):
+        return {"session": "CLOSED", "label": "⏸️ 美股休市 (盤後價)", "short_label": "⏸️ 休市", "is_extended": True, "tw_time": tw_str}
+    if 4 * 60 <= hm < 9 * 60 + 30:
+        return {"session": "PRE", "label": "🌅 美股盤前 (Pre-Market)", "short_label": "🌅 盤前", "is_extended": True, "tw_time": tw_str}
+    if 9 * 60 + 30 <= hm < 16 * 60:
+        return {"session": "REGULAR", "label": "🔥 美股盤中 (Regular)", "short_label": "🔥 盤中", "is_extended": False, "tw_time": tw_str}
+    if 16 * 60 <= hm < 20 * 60:
+        return {"session": "POST", "label": "🌙 美股盤後 (After-Hours)", "short_label": "🌙 盤後", "is_extended": True, "tw_time": tw_str}
+    return {"session": "OVERNIGHT", "label": "🌃 美股夜盤 (24H Overnight)", "short_label": "🌃 夜盤", "is_extended": True, "tw_time": tw_str}
+
+
+def _fetch_us_extended_quote(symbol: str) -> Dict[str, Any]:
+    fn = getattr(ce, "fetch_us_extended_quote", None)
+    if callable(fn):
+        res = fn(symbol)
+        if res:
+            return res
+    sym = symbol.strip().upper()
+    sess_info = _get_us_session_info()
+    sess = sess_info["session"]
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{sym}"
+            params = {"interval": "1m", "range": "1d", "includePrePost": "true"}
+            r = requests.get(url, params=params, timeout=7, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200:
+                continue
+            res = r.json().get("chart", {}).get("result")
+            if not res:
+                continue
+            item = res[0]
+            meta = item.get("meta", {})
+            reg_p = float(meta.get("regularMarketPrice") or 0.0)
+            prev_c = float(meta.get("chartPreviousClose") or meta.get("previousClose") or reg_p)
+            pre_p = float(meta.get("preMarketPrice") or 0.0)
+            post_p = float(meta.get("postMarketPrice") or 0.0)
+            overnight_p = float(meta.get("overnightMarketPrice") or 0.0)
+            quote = (item.get("indicators", {}).get("quote") or [{}])[0]
+            closes = [float(c) for c in (quote.get("close") or []) if c is not None and float(c) > 0]
+            latest_1m = closes[-1] if closes else 0.0
+
+            if sess == "REGULAR":
+                live_p = latest_1m or reg_p
+            elif sess == "PRE":
+                live_p = pre_p or latest_1m or reg_p
+            elif sess == "POST":
+                live_p = post_p or latest_1m or reg_p
+            elif sess == "OVERNIGHT":
+                live_p = overnight_p or post_p or latest_1m or reg_p
+            else:
+                live_p = post_p or overnight_p or latest_1m or reg_p
+
+            if live_p <= 0:
+                live_p = reg_p or prev_c
+            if prev_c <= 0:
+                prev_c = live_p
+            if reg_p <= 0:
+                reg_p = live_p
+
+            day_chg = live_p - prev_c
+            day_chg_pct = (day_chg / prev_c * 100.0) if prev_c > 0 else 0.0
+            ext_chg = live_p - reg_p
+            ext_chg_pct = (ext_chg / reg_p * 100.0) if reg_p > 0 else 0.0
+            return {
+                "symbol": sym,
+                "price": round(live_p, 4),
+                "regular_price": round(reg_p, 4),
+                "prev_close": round(prev_c, 4),
+                "day_chg": round(day_chg, 4),
+                "day_chg_pct": round(day_chg_pct, 2),
+                "ext_chg": round(ext_chg, 4),
+                "ext_chg_pct": round(ext_chg_pct, 2),
+                "session": sess,
+                "session_label": sess_info["label"],
+                "short_label": sess_info["short_label"],
+                "is_extended": sess_info["is_extended"],
+                "tw_time": sess_info["tw_time"],
+            }
+        except Exception:
+            continue
+    return {}
+
+
+def _fetch_ohlcv_full_session(symbol: str, market: str, interval: str, period: str) -> pd.DataFrame:
+    """支援 1分K (1m) 與美股全日交易 (includePrePost=true) K 線擷取"""
+    s = symbol.strip().upper()
+    m = market.strip().upper()
+    if m == "CRYPTO" or s in FALLBACK_CRYPTO_SYMBOLS:
+        tickers = [s if s.endswith("-USD") else f"{s}-USD"]
+    elif m == "TW" or re.match(r"^\d{4,6}[A-Z]?$", s):
+        base = s.replace(".TW", "").replace(".TWO", "")
+        tickers = [f"{base}.TWO", f"{base}.TW"] if s.endswith(".TWO") else [f"{base}.TW", f"{base}.TWO"]
+    else:
+        tickers = [s]
+
+    periods_to_try = [period]
+    if interval == "1m":
+        periods_to_try = [period, "1d", "5d"]
+    seen_p = set()
+    periods_to_try = [p for p in periods_to_try if not (p in seen_p or seen_p.add(p))]
+
+    for tk in tickers:
+        for per in periods_to_try:
+            for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                try:
+                    url = f"https://{host}/v8/finance/chart/{tk}"
+                    params = {"interval": interval, "range": per, "includePrePost": "true"}
+                    r = requests.get(url, params=params, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+                    if r.status_code != 200:
+                        continue
+                    res = r.json().get("chart", {}).get("result")
+                    if not res:
+                        continue
+                    item = res[0]
+                    ts = item.get("timestamp") or []
+                    quote = (item.get("indicators", {}).get("quote") or [{}])[0]
+                    if not ts or not quote.get("close"):
+                        continue
+                    idx = pd.to_datetime(ts, unit="s", utc=True).tz_convert("Asia/Taipei").tz_localize(None)
+                    df = pd.DataFrame({
+                        "Open": quote.get("open"),
+                        "High": quote.get("high"),
+                        "Low": quote.get("low"),
+                        "Close": quote.get("close"),
+                        "Volume": quote.get("volume"),
+                    }, index=idx)
+                    df.dropna(subset=["Close"], inplace=True)
+                    df["Open"] = df["Open"].fillna(df["Close"])
+                    df["High"] = df["High"].fillna(df["Close"])
+                    df["Low"] = df["Low"].fillna(df["Close"])
+                    df["Volume"] = df["Volume"].fillna(0)
+                    if len(df) >= 2:
+                        if m == "US" and interval == "1d":
+                            ext_q = _fetch_us_extended_quote(s)
+                            if ext_q and ext_q.get("price", 0) > 0:
+                                lp = float(ext_q["price"])
+                                df.iloc[-1, df.columns.get_loc("Close")] = lp
+                                if lp > float(df["High"].iloc[-1]):
+                                    df.iloc[-1, df.columns.get_loc("High")] = lp
+                                if lp < float(df["Low"].iloc[-1]):
+                                    df.iloc[-1, df.columns.get_loc("Low")] = lp
+                        return df
+                except Exception:
+                    continue
+    return ce.fetch_ohlcv(symbol, market=market, interval=interval, period=period)
 
 
 def _get_us_sector_map() -> Dict[str, List[str]]:
@@ -352,9 +525,6 @@ def _get_peer_stocks_by_tag(tag: str) -> List[Dict[str, str]]:
 
 
 def _enrich_df_with_tags(df: pd.DataFrame, default_market: str = "TW") -> pd.DataFrame:
-    fn = getattr(ce, "enrich_df_with_company_tags", None)
-    if callable(fn):
-        return fn(df, default_market=default_market)
     if df.empty or "代號" not in df.columns:
         return df
     out = df.copy()
@@ -366,6 +536,87 @@ def _enrich_df_with_tags(df: pd.DataFrame, default_market: str = "TW") -> pd.Dat
     out["產業屬性"] = sectors
     out["業務標籤"] = tag_strs
     return out
+
+
+def _compute_surge_ranking(df_market: pd.DataFrame, top_n: int = 30, market: str = "TW") -> pd.DataFrame:
+    """獨立防呆盤中急拉排行演算法（完全不受舊版 core_engine 參數簽名影響）"""
+    if df_market is None or df_market.empty:
+        return pd.DataFrame()
+    df = df_market.copy()
+    if market == "US":
+        for idx in df.head(35).index:
+            sym = str(df.at[idx, "代號"])
+            ext_q = _fetch_us_extended_quote(sym)
+            if ext_q and ext_q.get("price", 0) > 0:
+                lp = float(ext_q["price"])
+                df.at[idx, "成交價"] = round(lp, 2)
+                df.at[idx, "漲跌幅(%)"] = round(float(ext_q["day_chg_pct"]), 2)
+                if "最高" in df.columns and lp > float(df.at[idx, "最高"]):
+                    df.at[idx, "最高"] = round(lp, 2)
+                if "最低" in df.columns and lp < float(df.at[idx, "最低"]):
+                    df.at[idx, "最低"] = round(lp, 2)
+                df.at[idx, "交易時段"] = ext_q.get("short_label", "")
+
+    prev_c = df["昨收"].replace(0, np.nan).fillna(df["成交價"]) if "昨收" in df.columns else df["成交價"]
+    high_p = df["最高"] if "最高" in df.columns else df["成交價"]
+    low_p = df["最低"] if "最低" in df.columns else df["成交價"]
+    close_p = df["成交價"]
+
+    gain_pct = df["漲跌幅(%)"].clip(lower=-10, upper=20)
+    amp_pct = ((high_p - low_p) / prev_c * 100.0).clip(lower=0, upper=25)
+    hl_span = (high_p - low_p).replace(0, np.nan)
+    close_pos = ((close_p - low_p) / hl_span).fillna(0.5).clip(0, 1)
+
+    surge_score = (gain_pct * 4.5) + (amp_pct * 2.5) + (close_pos * 30.0)
+    df["日內振幅(%)"] = amp_pct.round(2)
+    df["近高點強度(%)"] = (close_pos * 100.0).round(1)
+    df["急拉評分"] = surge_score.round(1)
+    df["AI型態判讀"] = [
+        "🔥 強勢鎖高噴出" if (g >= 5.0 and c >= 0.85)
+        else ("⚡ 帶量急拉突破" if (g >= 2.5 and c >= 0.70)
+              else ("🎯 震盪走高轉強" if g >= 1.5
+                    else ("⚠️ 衝高回落留上影" if (a >= 4.0 and c < 0.45) else "📈 溫和墊高")))
+        for g, a, c in zip(gain_pct, amp_pct, close_pos)
+    ]
+    df = df[df["漲跌幅(%)"] > 0].sort_values("急拉評分", ascending=False).head(top_n).reset_index(drop=True)
+    df = _enrich_df_with_tags(df, default_market=market)
+    df.index = df.index + 1
+    return df
+
+
+def _fetch_quote_batch_realtime(records: List[Dict[str, Any]], usd_twd: float) -> pd.DataFrame:
+    """帳務即時估值：美股自動套用全日交易 (24H 盤前/盤中/盤後/夜盤) 最新報價"""
+    df = ce.fetch_quote_batch(records, usd_twd)
+    if df.empty:
+        return df
+    df = df.copy()
+    if "報價時段" not in df.columns:
+        df["報價時段"] = "🇹🇼 台股"
+    for idx, row in df.iterrows():
+        mkt = str(row.get("市場", "TW")).upper()
+        sym = str(row.get("代號", ""))
+        if mkt == "US":
+            ext_q = _fetch_us_extended_quote(sym)
+            if ext_q and ext_q.get("price", 0) > 0:
+                lp = float(ext_q["price"])
+                shares = float(row.get("股數", 0))
+                avg_cost = float(row.get("成本均價", 0))
+                mkt_val = lp * shares
+                pnl = (lp - avg_cost) * shares
+                roi = ((lp - avg_cost) / avg_cost * 100.0) if avg_cost > 0 else 0.0
+                df.at[idx, "現價"] = round(lp, 4)
+                df.at[idx, "日漲跌(%)"] = round(float(ext_q["day_chg_pct"]), 2)
+                df.at[idx, "原幣市值"] = round(mkt_val, 2)
+                df.at[idx, "原幣損益"] = round(pnl, 2)
+                df.at[idx, "台幣市值(TWD)"] = round(mkt_val * usd_twd, 0)
+                df.at[idx, "台幣損益(TWD)"] = round(pnl * usd_twd, 0)
+                df.at[idx, "報酬率(%)"] = round(roi, 2)
+                df.at[idx, "報價時段"] = ext_q.get("short_label", "🇺🇸 美股")
+        elif mkt == "CRYPTO":
+            df.at[idx, "報價時段"] = "🌐 24H加密"
+    if "產業屬性" not in df.columns:
+        df = _enrich_df_with_tags(df, "TW")
+    return df
 
 
 def _ai_analyze_portfolio(val_df: pd.DataFrame, usd_twd: float) -> Dict[str, Any]:
@@ -395,9 +646,6 @@ def _ai_analyze_portfolio(val_df: pd.DataFrame, usd_twd: float) -> Dict[str, Any
 
 
 def _fetch_us_sector_screener(sector_name: str) -> pd.DataFrame:
-    fn = getattr(ce, "fetch_us_sector_screener", None)
-    if callable(fn):
-        return fn(sector_name)
     sec_map = _get_us_sector_map()
     if sector_name == "🌐 全部美股賽道":
         symbols = []
@@ -411,14 +659,15 @@ def _fetch_us_sector_screener(sector_name: str) -> pd.DataFrame:
 
     rows: List[Dict[str, Any]] = []
     for sym in symbols:
-        sub = ce.fetch_ohlcv(sym, market="US", interval="1d", period="2mo")
+        sub = _fetch_ohlcv_full_session(sym, market="US", interval="1d", period="2mo")
         if sub is None or len(sub) < 2:
             continue
+        ext_q = _fetch_us_extended_quote(sym)
         close = sub["Close"].astype(float)
         vol = sub["Volume"].fillna(0).astype(float)
-        cur_p = float(close.iloc[-1])
-        prev_p = float(close.iloc[-2])
-        day_chg = ((cur_p - prev_p) / prev_p * 100.0) if prev_p > 0 else 0.0
+        cur_p = float(ext_q["price"]) if (ext_q and ext_q.get("price", 0) > 0) else float(close.iloc[-1])
+        prev_p = float(ext_q["prev_close"]) if (ext_q and ext_q.get("prev_close", 0) > 0) else float(close.iloc[-2])
+        day_chg = float(ext_q["day_chg_pct"]) if ext_q else (((cur_p - prev_p) / prev_p * 100.0) if prev_p > 0 else 0.0)
         p_5d = float(close.iloc[-6]) if len(close) >= 6 else float(close.iloc[0])
         mom_5d = ((cur_p - p_5d) / p_5d * 100.0) if p_5d > 0 else 0.0
         ma20 = float(close.tail(20).mean())
@@ -439,6 +688,7 @@ def _fetch_us_sector_screener(sector_name: str) -> pd.DataFrame:
             "業務標籤": "｜".join(prof["tags"][:3]),
             "現價(USD)": round(cur_p, 2),
             "漲跌幅(%)": round(day_chg, 2),
+            "交易時段": ext_q.get("short_label", "🇺🇸 美股") if ext_q else "🇺🇸 美股",
             "5日動能(%)": round(mom_5d, 2),
             "月線乖離(%)": round(ma20_bias, 2),
             "量比": round(vol_ratio, 2),
@@ -494,12 +744,9 @@ def _ai_analyze_stock(df: pd.DataFrame, symbol: str, market: str, pv_info: Dict[
 
 
 def _scan_15m_5m_slope(symbols: List[str], market: str = "TW") -> pd.DataFrame:
-    fn = getattr(ce, "scan_15m_5m_slope", None)
-    if callable(fn):
-        return fn(symbols, market=market)
     rows = []
     for sym in symbols[:12]:
-        df5 = ce.fetch_ohlcv(sym, market=market, interval="5m", period="1d")
+        df5 = _fetch_ohlcv_full_session(sym, market=market, interval="5m", period="1d")
         if df5.empty or len(df5) < 4:
             continue
         last3 = df5.iloc[-3:]
@@ -652,28 +899,25 @@ def cached_usd_twd() -> float:
     return ce.get_usd_twd_rate()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def cached_valuation(ledger_json: str, usd_twd: float) -> pd.DataFrame:
     records = json.loads(ledger_json)
     if not records:
         return pd.DataFrame()
-    df = ce.fetch_quote_batch(records, usd_twd)
-    if not df.empty and "產業屬性" not in df.columns:
-        df = _enrich_df_with_tags(df, "TW")
-    return df
+    return _fetch_quote_batch_realtime(records, usd_twd)
 
 
-@st.cache_data(ttl=90, show_spinner=False)
+@st.cache_data(ttl=45, show_spinner=False)
 def cached_us_sector(sector_name: str) -> pd.DataFrame:
     return _fetch_us_sector_screener(sector_name)
 
 
-@st.cache_data(ttl=90, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_tw_market() -> pd.DataFrame:
     return ce.fetch_tw_market_all()
 
 
-@st.cache_data(ttl=90, show_spinner=False)
+@st.cache_data(ttl=45, show_spinner=False)
 def cached_us_market() -> pd.DataFrame:
     return ce.fetch_us_market_all()
 
@@ -686,9 +930,14 @@ def cached_crypto(symbols_tuple: tuple, usd_twd: float) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=20, show_spinner=False)
 def cached_ohlcv(symbol: str, market: str, interval: str, period: str) -> pd.DataFrame:
-    return ce.fetch_ohlcv(symbol, market=market, interval=interval, period=period)
+    return _fetch_ohlcv_full_session(symbol, market=market, interval=interval, period=period)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def cached_us_ext_quote(symbol: str) -> Dict[str, Any]:
+    return _fetch_us_extended_quote(symbol)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -764,14 +1013,15 @@ def _render_quick_inspect_bar(symbol: str, name: str, market: str, extra_badge: 
 # ==============================================================================
 
 usd_twd = cached_usd_twd()
+us_sess = _get_us_session_info()
 ledger_json = json.dumps(st.session_state.ledger, ensure_ascii=False, sort_keys=True)
 val_df = cached_valuation(ledger_json, usd_twd) if st.session_state.ledger else pd.DataFrame()
 
 st.markdown(
     f"""
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-        <span style="font-size:1.18rem; font-weight:800;">📈 AI 智能看盤與美股選股</span>
-        <span style="font-size:0.78rem; color:#94a3b8;">USD/TWD {usd_twd:.2f}</span>
+        <span style="font-size:1.15rem; font-weight:800;">📈 AI 智能看盤與美股選股</span>
+        <span style="font-size:0.75rem; color:#94a3b8;">USD/TWD {usd_twd:.2f} · {us_sess['short_label']}</span>
     </div>
     """,
     unsafe_allow_html=True,
@@ -943,9 +1193,9 @@ if st.session_state.active_tab == "portfolio":
         disp_df = disp_df.reset_index(drop=True)
         show_cols = [c for c in [
             "代號", "名稱", "現價", "報酬率(%)", "台幣損益(TWD)", "台幣市值(TWD)",
-            "日漲跌(%)", "股數", "成本均價", "市場", "產業屬性", "業務標籤"
+            "日漲跌(%)", "報價時段", "股數", "成本均價", "市場", "產業屬性", "業務標籤"
         ] if c in disp_df.columns]
-        st.caption("💡 表格可左右滑動；點擊任一列即可展開業務介紹並跳轉「📈 AI看盤」")
+        st.caption(f"💡 美股已自動貼合「{us_sess['label']}」即時更新；點擊任一列可跳轉「📈 AI看盤」")
         sel_idx = _safe_selectable_dataframe(disp_df[show_cols], key="pf_table_sel", height=360)
         if sel_idx is not None and sel_idx < len(disp_df):
             row = disp_df.iloc[sel_idx]
@@ -953,7 +1203,7 @@ if st.session_state.active_tab == "portfolio":
                 symbol=str(row["代號"]),
                 name=str(row["名稱"]),
                 market=str(row["市場"]),
-                extra_badge=f"報酬率 {row['報酬率(%)']:+.2f}% ｜ 現價 {row['現價']}",
+                extra_badge=f"報酬率 {row['報酬率(%)']:+.2f}% ｜ 現價 {row['現價']} ({row.get('報價時段', '')})",
                 key_prefix="pf_qi",
             )
 
@@ -1022,7 +1272,7 @@ if st.session_state.active_tab == "portfolio":
 
 
 # ==============================================================================
-# 頁面 2：📈 AI 看盤（橫向滑動自選列 ＋ 業務名片 ＋ 可點標籤 ＋ 極簡 K 線）
+# 頁面 2：📈 AI 看盤（1分K~週K ＋ 美股全日24H即時報價 ＋ 橫向滑動自選列）
 # ==============================================================================
 
 elif st.session_state.active_tab == "chart":
@@ -1053,18 +1303,21 @@ elif st.session_state.active_tab == "chart":
                     args=(s, m),
                 )
 
+    # K 線週期新增「1分」(1分K)
     tf_map = {
+        "1分": ("1m", "2d"),
+        "5分": ("5m", "5d"),
+        "15分": ("15m", "5d"),
+        "60分": ("60m", "1mo"),
         "日K": ("1d", "6mo"),
         "週K": ("1wk", "2y"),
-        "60分": ("60m", "1mo"),
-        "15分": ("15m", "5d"),
-        "5分": ("5m", "5d"),
     }
     iv, per = tf_map.get(st.session_state.chart_tf, ("1d", "6mo"))
 
-    with st.spinner(f"載入 {cur_sym} 即時資料與 AI 分析..."):
+    with st.spinner(f"載入 {cur_sym} 全日即時資料與 AI 分析..."):
         prof = cached_profile(cur_sym, "", cur_mkt)
         df_raw = cached_ohlcv(cur_sym, cur_mkt, interval=iv, period=per)
+        us_ext = cached_us_ext_quote(cur_sym) if cur_mkt == "US" else {}
 
     fund_html = "".join(
         f'<span class="fund-chip">{k}: {v}</span>'
@@ -1134,17 +1387,29 @@ elif st.session_state.active_tab == "chart":
                 st.caption("目前知識庫中暫無其他相同標籤標的。")
 
     if df_raw.empty or len(df_raw) < 5:
-        st.error(f"無法取得 {cur_sym} ({cur_mkt}) 的行情資料，請確認代號是否正確或切換其他週期。")
+        st.error(f"無法取得 {cur_sym} ({cur_mkt}) 的 {st.session_state.chart_tf} 資料，請嘗試切換其他週期。")
     else:
         df_ind = ce.compute_indicators(df_raw)
         pv_info = ce.compute_price_volume_levels(df_ind)
         tr_info = ce.compute_trendlines_and_fib(df_ind)
         ai_res = _ai_analyze_stock(df_ind, cur_sym, cur_mkt, pv_info, tr_info, prof)
 
-        last_p = float(df_ind["Close"].iloc[-1])
-        prev_p = float(df_ind["Close"].iloc[-2]) if len(df_ind) >= 2 else last_p
+        last_p = float(us_ext["price"]) if (cur_mkt == "US" and us_ext.get("price", 0) > 0) else float(df_ind["Close"].iloc[-1])
+        if cur_mkt == "US" and us_ext.get("prev_close", 0) > 0:
+            prev_p = float(us_ext["prev_close"])
+        else:
+            prev_p = float(df_ind["Close"].iloc[-2]) if len(df_ind) >= 2 else last_p
         chg = last_p - prev_p
         chg_pct = (chg / prev_p * 100.0) if prev_p > 0 else 0.0
+
+        ext_html = ""
+        if cur_mkt == "US" and us_ext:
+            reg_p = float(us_ext.get("regular_price", last_p))
+            ext_pct = float(us_ext.get("ext_chg_pct", 0.0))
+            ext_html = (
+                f'<div><span class="ext-badge">{us_ext.get("session_label", "")} · '
+                f'盤中收盤 ${reg_p:,.2f}（盤後/夜盤 {ext_pct:+.2f}%）· 台灣時間 {us_ext.get("tw_time", "")}</span></div>'
+            )
 
         st.markdown(
             f"""
@@ -1162,6 +1427,7 @@ elif st.session_state.active_tab == "chart":
                         </span>
                     </div>
                 </div>
+                {ext_html}
                 <div style="margin-top:8px; font-size:0.88rem; color:#e2e8f0;">
                     🤖 <b>AI 操盤建議：</b>{ai_res['action_advice']}
                 </div>
@@ -1206,6 +1472,13 @@ elif st.session_state.active_tab == "chart":
             show_fib = o6.checkbox("費波那契回撤", value=False)
             sub_ind = o7.selectbox("副圖指標", ["MACD", "KD", "RSI"], index=0)
 
+        # 盤中分時圖 (1分/5分/15分/60分) 使用連續交易時段類別軸，消除休市空白斷層
+        is_intraday = iv in ("1m", "5m", "15m", "60m")
+        if is_intraday and cur_mkt != "CRYPTO":
+            x_vals = df_ind.index.strftime("%m/%d %H:%M")
+        else:
+            x_vals = df_ind.index
+
         fig = make_subplots(
             rows=3, cols=1,
             shared_xaxes=True,
@@ -1215,7 +1488,7 @@ elif st.session_state.active_tab == "chart":
 
         fig.add_trace(
             go.Candlestick(
-                x=df_ind.index,
+                x=x_vals,
                 open=df_ind["Open"],
                 high=df_ind["High"],
                 low=df_ind["Low"],
@@ -1233,7 +1506,7 @@ elif st.session_state.active_tab == "chart":
             for w, clr in ((5, "#facc15"), (20, "#38bdf8"), (60, "#c084fc")):
                 if f"MA{w}" in df_ind.columns:
                     fig.add_trace(
-                        go.Scatter(x=df_ind.index, y=df_ind[f"MA{w}"], name=f"MA{w}", line=dict(width=1.4, color=clr)),
+                        go.Scatter(x=x_vals, y=df_ind[f"MA{w}"], name=f"MA{w}", line=dict(width=1.4, color=clr)),
                         row=1, col=1,
                     )
         if show_poc:
@@ -1247,35 +1520,35 @@ elif st.session_state.active_tab == "chart":
             )
         if show_vwap and "VWAP" in df_ind.columns:
             fig.add_trace(
-                go.Scatter(x=df_ind.index, y=df_ind["VWAP"], name="VWAP", line=dict(width=1.4, dash="dash", color="#fb7185")),
+                go.Scatter(x=x_vals, y=df_ind["VWAP"], name="VWAP", line=dict(width=1.4, dash="dash", color="#fb7185")),
                 row=1, col=1,
             )
         if show_bb and "BB_UPPER" in df_ind.columns:
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["BB_UPPER"], name="BB上軌", line=dict(width=1, color="#94a3b8")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["BB_LOWER"], name="BB下軌", line=dict(width=1, color="#94a3b8"), fill="tonexty", fillcolor="rgba(148,163,184,0.08)"), row=1, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["BB_UPPER"], name="BB上軌", line=dict(width=1, color="#94a3b8")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["BB_LOWER"], name="BB下軌", line=dict(width=1, color="#94a3b8"), fill="tonexty", fillcolor="rgba(148,163,184,0.08)"), row=1, col=1)
         if show_trend:
-            fig.add_trace(go.Scatter(x=df_ind.index, y=tr_info["res_line"], name="壓力趨勢線", line=dict(width=1.2, dash="dash", color="#f87171")), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df_ind.index, y=tr_info["sup_line"], name="支撐趨勢線", line=dict(width=1.2, dash="dash", color="#4ade80")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=tr_info["res_line"], name="壓力趨勢線", line=dict(width=1.2, dash="dash", color="#f87171")), row=1, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=tr_info["sup_line"], name="支撐趨勢線", line=dict(width=1.2, dash="dash", color="#4ade80")), row=1, col=1)
         if show_fib:
             for flbl, fval in tr_info["fib"].items():
                 if any(k in flbl for k in ("0.382", "0.500", "0.618")):
                     fig.add_hline(y=fval, line_dash="dashdot", line_color="#a78bfa", annotation_text=f"{flbl}: {fval:,.2f}", row=1, col=1)
 
         vol_colors = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df_ind["Close"], df_ind["Open"])]
-        fig.add_trace(go.Bar(x=df_ind.index, y=df_ind["Volume"], name="成交量", marker_color=vol_colors, opacity=0.75), row=2, col=1)
+        fig.add_trace(go.Bar(x=x_vals, y=df_ind["Volume"], name="成交量", marker_color=vol_colors, opacity=0.75), row=2, col=1)
 
         if sub_ind == "MACD":
             hist_colors = ["#ef4444" if v >= 0 else "#22c55e" for v in df_ind["MACD_HIST"]]
-            fig.add_trace(go.Bar(x=df_ind.index, y=df_ind["MACD_HIST"], name="MACD柱", marker_color=hist_colors), row=3, col=1)
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["MACD"], name="DIF", line=dict(width=1.3, color="#38bdf8")), row=3, col=1)
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["MACD_SIGNAL"], name="MACD", line=dict(width=1.3, color="#facc15")), row=3, col=1)
+            fig.add_trace(go.Bar(x=x_vals, y=df_ind["MACD_HIST"], name="MACD柱", marker_color=hist_colors), row=3, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["MACD"], name="DIF", line=dict(width=1.3, color="#38bdf8")), row=3, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["MACD_SIGNAL"], name="MACD", line=dict(width=1.3, color="#facc15")), row=3, col=1)
         elif sub_ind == "KD":
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["K"], name="K(9)", line=dict(width=1.4, color="#38bdf8")), row=3, col=1)
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["D"], name="D(9)", line=dict(width=1.4, color="#facc15")), row=3, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["K"], name="K(9)", line=dict(width=1.4, color="#38bdf8")), row=3, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["D"], name="D(9)", line=dict(width=1.4, color="#facc15")), row=3, col=1)
             fig.add_hline(y=80, line_dash="dot", line_color="#ef4444", row=3, col=1)
             fig.add_hline(y=20, line_dash="dot", line_color="#22c55e", row=3, col=1)
         else:
-            fig.add_trace(go.Scatter(x=df_ind.index, y=df_ind["RSI14"], name="RSI(14)", line=dict(width=1.5, color="#c084fc")), row=3, col=1)
+            fig.add_trace(go.Scatter(x=x_vals, y=df_ind["RSI14"], name="RSI(14)", line=dict(width=1.5, color="#c084fc")), row=3, col=1)
             fig.add_hline(y=70, line_dash="dot", line_color="#ef4444", row=3, col=1)
             fig.add_hline(y=30, line_dash="dot", line_color="#22c55e", row=3, col=1)
 
@@ -1287,17 +1560,19 @@ elif st.session_state.active_tab == "chart":
             template="plotly_dark",
             dragmode="pan",
         )
-        if iv == "1d":
+        if is_intraday and cur_mkt != "CRYPTO":
+            fig.update_xaxes(type="category", nticks=7)
+        elif iv == "1d" and cur_mkt != "CRYPTO":
             fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "scrollZoom": False})
 
 
 # ==============================================================================
-# 頁面 3：🇺🇸 美股產業類別選股（單排橫向滑動 10 大美股賽道 ＋ AI 策略膠囊列）
+# 頁面 3：🇺🇸 美股產業類別選股（單排橫向滑動 10 大美股賽道 ＋ 全日即時報價）
 # ==============================================================================
 
 elif st.session_state.active_tab == "us_screener":
-    st.markdown("#### 🇺🇸 美股產業類別選股中心")
+    st.markdown(f"#### 🇺🇸 美股產業類別選股中心（{us_sess['short_label']}）")
     st.markdown('<div class="swipe-hint">⇄ 左右滑動產業賽道與 AI 策略膠囊，點擊表格任一檔即展開業務名片</div>', unsafe_allow_html=True)
 
     all_sectors = _get_us_sector_list() + ["🌐 全部美股賽道"]
@@ -1326,7 +1601,7 @@ elif st.session_state.active_tab == "us_screener":
     cur_sec = st.session_state.us_selected_sector
     cur_strat = st.session_state.us_selected_strategy
 
-    with st.spinner(f"正在掃描「{cur_sec}」美股即時報價與 AI 動能評分..."):
+    with st.spinner(f"正在掃描「{cur_sec}」美股全日即時報價與 AI 動能評分..."):
         us_df = cached_us_sector(cur_sec)
 
     if us_df.empty:
@@ -1378,7 +1653,7 @@ elif st.session_state.active_tab == "us_screener":
             fig_sec.update_layout(
                 height=max(210, len(chart_sub) * 26 + 36),
                 margin=dict(l=6, r=68, t=8, b=8),
-                xaxis_title="當日漲跌幅 (%)",
+                xaxis_title="全日即時漲跌幅 (%)",
                 template="plotly_dark",
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
@@ -1386,9 +1661,9 @@ elif st.session_state.active_tab == "us_screener":
             )
             st.plotly_chart(fig_sec, use_container_width=True, config={"displayModeBar": False, "scrollZoom": False})
 
-            st.caption(f"💡 共 {len(filt_df)} 檔｜表格可左右滑動，點擊任一列展開業務名片並進入 AI 看盤")
+            st.caption(f"💡 共 {len(filt_df)} 檔（已貼合 {us_sess['label']}）｜點擊任一列展開業務名片並進入 AI 看盤")
             us_cols = [c for c in [
-                "代號", "名稱", "現價(USD)", "漲跌幅(%)", "AI強弱評分",
+                "代號", "名稱", "現價(USD)", "漲跌幅(%)", "交易時段", "AI強弱評分",
                 "AI選股判讀", "5日動能(%)", "月線乖離(%)", "量比", "業務標籤"
             ] if c in filt_df.columns]
             if cur_sec == "🌐 全部美股賽道" and "產業類別" in filt_df.columns:
@@ -1409,7 +1684,7 @@ elif st.session_state.active_tab == "us_screener":
 
 
 # ==============================================================================
-# 頁面 4：🚀 盤中急拉監控 ＋ AI 型態判讀
+# 頁面 4：🚀 盤中急拉監控 ＋ AI 型態判讀（已修復 TypeError）
 # ==============================================================================
 
 elif st.session_state.active_tab == "surge":
@@ -1432,16 +1707,14 @@ elif st.session_state.active_tab == "surge":
         )
 
     sg_mkt = st.session_state.surge_mkt
-    with st.spinner("掃描盤中強勢急拉標的..."):
+    with st.spinner("掃描盤中／全日強勢急拉標的..."):
         raw_mkt = cached_tw_market() if sg_mkt == "TW" else cached_us_market()
-        surge_df = ce.compute_surge_ranking(raw_mkt, top_n=30, market=sg_mkt)
-        if not surge_df.empty and "產業屬性" not in surge_df.columns:
-            surge_df = _enrich_df_with_tags(surge_df, default_market=sg_mkt)
+        surge_df = _compute_surge_ranking(raw_mkt, top_n=30, market=sg_mkt)
 
     if surge_df.empty:
         st.warning("目前無急拉資料，可能為休市時段或連線逾時。")
     else:
-        show_cols = [c for c in ["代號", "名稱", "成交價", "漲跌幅(%)", "急拉評分", "AI型態判讀", "日內振幅(%)", "近高點強度(%)", "產業屬性", "業務標籤"] if c in surge_df.columns]
+        show_cols = [c for c in ["代號", "名稱", "成交價", "漲跌幅(%)", "交易時段", "急拉評分", "AI型態判讀", "日內振幅(%)", "近高點強度(%)", "產業屬性", "業務標籤"] if c in surge_df.columns]
         sel_sg = _safe_selectable_dataframe(surge_df[show_cols], key=f"surge_tbl_{sg_mkt}", height=420)
         if sel_sg is not None and sel_sg < len(surge_df):
             r = surge_df.iloc[sel_sg]
@@ -1498,10 +1771,18 @@ elif st.session_state.active_tab == "top50":
     else:
         vol_col = "成交量(張)" if mkt_t50 == "TW" else "成交量(百萬股)"
         top_df = raw_df.sort_values(vol_col, ascending=False).head(50).reset_index(drop=True)
+        if mkt_t50 == "US":
+            for idx in top_df.head(25).index:
+                sym = str(top_df.at[idx, "代號"])
+                ext_q = _fetch_us_extended_quote(sym)
+                if ext_q and ext_q.get("price", 0) > 0:
+                    top_df.at[idx, "成交價"] = round(float(ext_q["price"]), 2)
+                    top_df.at[idx, "漲跌幅(%)"] = round(float(ext_q["day_chg_pct"]), 2)
+                    top_df.at[idx, "交易時段"] = ext_q.get("short_label", "")
         top_df = _enrich_df_with_tags(top_df, default_market=mkt_t50)
         top_df.index = top_df.index + 1
 
-        show_cols = [c for c in ["代號", "名稱", "成交價", "漲跌幅(%)", vol_col, "產業屬性", "業務標籤"] if c in top_df.columns]
+        show_cols = [c for c in ["代號", "名稱", "成交價", "漲跌幅(%)", "交易時段", vol_col, "產業屬性", "業務標籤"] if c in top_df.columns]
         sel_t50 = _safe_selectable_dataframe(top_df[show_cols], key=f"t50_tbl_{mkt_t50}", height=460)
         if sel_t50 is not None and sel_t50 < len(top_df):
             r = top_df.iloc[sel_t50]
